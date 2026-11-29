@@ -133,6 +133,7 @@ pub struct Renderer {
     texture: glow::Texture,
     viewport_loc: Option<glow::UniformLocation>,
     atlas: Atlas,
+    background: Option<(glow::Texture, u32, u32)>,
     bg: Vec<Instance>,
     fg: Vec<Instance>,
     pub width: u32,
@@ -196,6 +197,7 @@ impl Renderer {
             texture,
             viewport_loc,
             atlas: Atlas::new(),
+            background: None,
             bg: Vec::new(),
             fg: Vec::new(),
             width,
@@ -209,6 +211,35 @@ impl Renderer {
             self.width = width;
             self.height = height;
         }
+    }
+
+    /// Sets the image tiled under the text.
+    pub fn set_background(&mut self, image: &crate::image::Rgba) -> Result<(), String> {
+        unsafe {
+            let gl = &self.gl;
+            let tex = gl.create_texture()?;
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                image.width as i32,
+                image.height as i32,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(&image.data)),
+            );
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, glow::REPEAT as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, glow::REPEAT as i32);
+            if let Some((old, _, _)) = self.background.replace((tex, image.width, image.height)) {
+                gl.delete_texture(old);
+            }
+        }
+        Ok(())
     }
 
     /// Forgets rasterized glyphs (after a font size change).
@@ -279,11 +310,24 @@ impl Renderer {
             gl.uniform_2_f32(self.viewport_loc.as_ref(), self.width as f32, self.height as f32);
             gl.bind_vertex_array(Some(self.vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+            gl.active_texture(glow::TEXTURE0);
+            if let Some((tex, iw, ih)) = self.background {
+                let (w, h) = (self.width as f32, self.height as f32);
+                let quad = Instance {
+                    rect: [0.0, 0.0, w, h],
+                    uv: [0.0, 0.0, w / iw as f32, h / ih as f32],
+                    color: [255; 4],
+                    kind: COLOR,
+                };
+                let bytes = std::slice::from_raw_parts(&quad as *const Instance as *const u8, std::mem::size_of::<Instance>());
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
+                gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+                gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, 1);
+            }
             let mut all = std::mem::take(&mut self.bg);
             all.extend_from_slice(&self.fg);
             let bytes = std::slice::from_raw_parts(all.as_ptr() as *const u8, std::mem::size_of_val(all.as_slice()));
             gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes, glow::STREAM_DRAW);
-            gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
             gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, all.len() as i32);
             all.clear();

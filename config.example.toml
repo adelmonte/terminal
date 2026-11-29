@@ -20,6 +20,8 @@ padding = 2                 # logical pixels around the text
 opacity = 1.0               # background opacity, 0 to 1
 width = 640                 # initial size, until the compositor picks one
 height = 400
+# background-image = "~/.config/terminal/background.png"   # PNG tiled under the text at device-pixel size;
+                                                           # keeps its own alpha (opacity is for the color behind it)
 
 [cursor]
 shape = "block"             # block | beam | underline (programs may change it)

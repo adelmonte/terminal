@@ -78,11 +78,22 @@ pub struct Window {
     /// Logical size until the compositor picks one.
     pub width: u32,
     pub height: u32,
+    /// A PNG tiled under the text, at one image pixel per device pixel. It
+    /// keeps its own alpha; `opacity` applies to the color behind it.
+    pub background_image: Option<String>,
 }
 
 impl Default for Window {
     fn default() -> Window {
-        Window { padding: 2.0, opacity: 1.0, width: 640, height: 400 }
+        Window { padding: 2.0, opacity: 1.0, width: 640, height: 400, background_image: None }
+    }
+}
+
+/// Expands a leading `~/`.
+pub fn expand_home(p: &str) -> PathBuf {
+    match (p.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => PathBuf::from(p),
     }
 }
 

@@ -2,6 +2,7 @@ mod app;
 mod config;
 mod font;
 mod grid;
+mod image;
 mod keys;
 mod pty;
 mod render;

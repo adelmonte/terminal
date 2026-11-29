@@ -619,7 +619,13 @@ pub fn run(opts: Options) -> Result<(), String> {
     }
 
     let (w, h) = (config.window.width.max(1), config.window.height.max(1));
-    let renderer = Renderer::new(&conn, window.wl_surface(), w, h)?;
+    let mut renderer = Renderer::new(&conn, window.wl_surface(), w, h)?;
+    let mut errors: Vec<String> = opts.config_error.into_iter().collect();
+    if let Some(path) = &config.window.background_image {
+        if let Err(e) = crate::image::load_png(&config::expand_home(path)).and_then(|img| renderer.set_background(&img)) {
+            errors.push(format!("background-image: {e}"));
+        }
+    }
     let m = fonts.metrics;
     let pad = (config.window.padding as f64).round() as u32;
     let cols = (w.saturating_sub(2 * pad) / m.cell_w).max(1) as usize;
@@ -632,7 +638,6 @@ pub fn run(opts: Options) -> Result<(), String> {
     };
     term.cursor_shape = term.default_shape;
     let mut parser = vte::Parser::new();
-    let mut errors: Vec<String> = opts.config_error.into_iter().collect();
     errors.extend(key_errors);
     for e in &errors {
         eprintln!("terminal: {e}");
