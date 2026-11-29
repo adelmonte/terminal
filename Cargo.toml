@@ -1,0 +1,27 @@
+[package]
+name = "terminal"
+version = "0.1.0"
+edition = "2024"
+description = "A GPU-accelerated Wayland terminal emulator"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/adelmonte/terminal"
+
+[dependencies]
+fontconfig = "0.11.0"
+glow = "0.18.0"
+khronos-egl = { version = "6.0.0", features = ["static"] }
+rustix = { version = "1.1.6", features = ["pty", "termios", "process", "fs", "stdio"] }
+serde = { version = "1.0.229", features = ["derive"] }
+smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop", "xkbcommon"] }
+swash = "0.2.10"
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde"] }
+unicode-width = "0.2.3"
+vte = "0.15.0"
+wayland-egl = "0.32.11"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

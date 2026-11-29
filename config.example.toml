@@ -1,0 +1,77 @@
+# ~/.config/terminal/config.toml
+# Every key is optional; the values below are the defaults.
+# Any key can also be set for one window: terminal -o font.size=12 -o window.padding=0
+
+# shell = "/usr/bin/fish"   # default: $SHELL
+scrollback-lines = 10000
+
+[font]
+family = "monospace"        # a fontconfig family name
+style = "Regular"
+bold-style = "Bold"
+italic-style = "Italic"
+bold-italic-style = "Bold Italic"
+size = 11.0                 # points
+adjust-line-height = 0      # device pixels added to the cell height (may be negative)
+adjust-column-width = 0     # device pixels added to the cell width
+
+[window]
+padding = 2                 # logical pixels around the text
+opacity = 1.0               # background opacity, 0 to 1
+width = 640                 # initial size, until the compositor picks one
+height = 400
+
+[cursor]
+shape = "block"             # block | beam | underline (programs may change it)
+blink-interval = 0.5        # seconds per phase, 0 = no blinking
+stop-blinking-after = 15.0  # seconds without input
+
+[mouse]
+copy-on-select = false      # copy selected text to the clipboard right away
+wheel-scroll-multiplier = 5.0
+touch-scroll-multiplier = 1.0
+
+[colors]
+# foreground = "#dddddd"
+# background = "#000000"
+# selection-foreground = "#000000"   # with neither set, selected cells are shown in reverse video
+# selection-background = "#fffacd"
+# cursor = "#cccccc"
+# cursor-text = "#111111"
+
+[colors.palette]
+0 = "#000000"
+1 = "#cc0403"
+2 = "#19cb00"
+3 = "#cecb00"
+4 = "#0d73cc"
+5 = "#cb1ed1"
+6 = "#0dcdcd"
+7 = "#dddddd"
+8 = "#767676"
+9 = "#f2201f"
+10 = "#23fd00"
+11 = "#fffd00"
+12 = "#1a8fff"
+13 = "#fd28ff"
+14 = "#14ffff"
+15 = "#ffffff"
+# Entries 16-255 default to the xterm color cube and gray ramp.
+
+[keys]
+# Default bindings; map a key to "none" to pass it to the program instead.
+# "ctrl+shift+c" = "copy"
+# "ctrl+shift+v" = "paste"
+# "shift+insert" = "paste"
+# "ctrl+shift+up" = "scroll-line-up"
+# "ctrl+shift+down" = "scroll-line-down"
+# "shift+page_up" = "scroll-page-up"
+# "shift+page_down" = "scroll-page-down"
+# "ctrl+shift+page_up" = "scroll-page-up"
+# "ctrl+shift+page_down" = "scroll-page-down"
+# "ctrl+shift+home" = "scroll-home"
+# "ctrl+shift+end" = "scroll-end"
+# "ctrl+shift+equal" = "increase-font-size"
+# "ctrl+shift+plus" = "increase-font-size"
+# "ctrl+shift+minus" = "decrease-font-size"
+# "ctrl+shift+backspace" = "reset-font-size"
