@@ -47,7 +47,7 @@ focus-follows-mouse = false # the window under the pointer takes the keyboard fo
 [colors]
 # foreground = "#dddddd"
 # background = "#000000"
-# selection-foreground = "#000000"   # with neither set, selected cells are shown in reverse video
+# selection-foreground = "#000000"   # with neither set, selections use the foreground and background swapped
 # selection-background = "#fffacd"
 # cursor = "#cccccc"
 # cursor-text = "#111111"

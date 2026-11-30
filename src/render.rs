@@ -606,9 +606,10 @@ impl Renderer {
                     std::mem::swap(&mut fg, &mut bg);
                     bg_set = true;
                 }
-                if term.is_selected(Point { line, col: x }) {
+                let selected = term.is_selected(Point { line, col: x });
+                if selected {
                     match (style.selection_fg, style.selection_bg) {
-                        (None, None) => std::mem::swap(&mut fg, &mut bg),
+                        (None, None) => (fg, bg) = (term.palette.bg, term.palette.fg),
                         (sfg, sbg) => {
                             fg = sfg.unwrap_or(fg);
                             bg = sbg.unwrap_or(bg);
@@ -616,7 +617,7 @@ impl Renderer {
                     }
                     bg_set = true;
                 }
-                if f & flags::DIM != 0 {
+                if f & flags::DIM != 0 && !(selected && style.selection_fg.is_some()) {
                     fg = Rgb(
                         ((fg.0 as u16 + bg.0 as u16) / 2) as u8,
                         ((fg.1 as u16 + bg.1 as u16) / 2) as u8,
@@ -625,7 +626,7 @@ impl Renderer {
                 }
                 let is_cursor = show_cursor && x == cur_x && y == cur_y;
                 let block = is_cursor && style.focused && style.cursor_shape == CursorShape::Block;
-                if bg_set && (bg != default_bg || f & flags::INVERSE != 0) {
+                if bg_set && (bg != default_bg || f & flags::INVERSE != 0 || selected) {
                     self.rect(false, px, py, cw * width, ch, rgba(bg, 255));
                 }
                 if block {
@@ -693,7 +694,7 @@ impl Renderer {
                     }
                     let ul = cell.attrs.underline();
                     if ul != 0 {
-                        let color = if cell.attrs.ul == Color::Default { fg } else { term.resolve(cell.attrs.ul, true) };
+                        let color = if cell.attrs.ul == Color::Default || selected { fg } else { term.resolve(cell.attrs.ul, true) };
                         let t = m.underline_thickness as f32;
                         let uy = py + m.underline_pos as f32;
                         self.rect(true, px, uy, cw * width, t, rgba(color, 255));
