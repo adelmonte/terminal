@@ -558,6 +558,7 @@ dependencies = [
  "fontconfig",
  "glow",
  "khronos-egl",
+ "miniz_oxide 0.8.9",
  "png",
  "rustix",
  "serde",
@@ -567,6 +568,7 @@ dependencies = [
  "unicode-width",
  "vte",
  "wayland-egl",
+ "xkbcommon",
 ]
 
 [[package]]

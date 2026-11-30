@@ -1,40 +1,54 @@
 # Maintainer: adelmonte
+# Builds from this checkout (uncommitted changes included): cd packaging && makepkg
 pkgname=terminal
 pkgver=0.1.0
-pkgrel=1
+pkgrel=2
 pkgdesc='GPU-accelerated Wayland terminal emulator speaking the kitty protocols'
 arch=('x86_64')
 url='https://github.com/adelmonte/terminal'
 license=('GPL-3.0-or-later')
-depends=('wayland' 'libglvnd' 'fontconfig' 'libxkbcommon' 'kitty-terminfo' 'glibc' 'gcc-libs')
-makedepends=('cargo')
-source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('SKIP')
+depends=('wayland' 'libglvnd' 'fontconfig' 'libxkbcommon' 'glibc' 'gcc-libs')
+makedepends=('cargo' 'ncurses')
+provides=('kitty-terminfo')
+conflicts=('kitty-terminfo')
+replaces=('kitty-terminfo')
+optdepends=('file: open-actions by file type')
+source=()
 options=('!lto')
 
 prepare() {
-  cd "$pkgname-$pkgver"
+  rm -rf "$srcdir/$pkgname"
+  mkdir -p "$srcdir/$pkgname"
+  tar -C "$startdir/.." --exclude=./target --exclude=./.git --exclude=./packaging/src --exclude=./packaging/pkg \
+    --exclude='./packaging/*.pkg.tar.*' -cf - . | tar -C "$srcdir/$pkgname" -xf -
+  cd "$srcdir/$pkgname"
   export RUSTUP_TOOLCHAIN=stable
   cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 
 build() {
-  cd "$pkgname-$pkgver"
+  cd "$srcdir/$pkgname"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   cargo build --frozen --release
 }
 
 check() {
-  cd "$pkgname-$pkgver"
+  cd "$srcdir/$pkgname"
   export RUSTUP_TOOLCHAIN=stable
   cargo test --frozen --release
 }
 
 package() {
-  cd "$pkgname-$pkgver"
-  install -Dm755 target/${CARGO_BUILD_TARGET:-.}/release/terminal "$pkgdir/usr/bin/terminal"
+  cd "$srcdir/$pkgname"
+  install -Dm755 target/release/terminal "$pkgdir/usr/bin/terminal"
   install -Dm644 packaging/terminal.desktop "$pkgdir/usr/share/applications/terminal.desktop"
+  install -Dm644 packaging/icons/terminal.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/adelmonte-terminal.svg"
+  for size in 16 24 32 48 64 128 256; do
+    install -Dm644 "packaging/icons/terminal-$size.png" "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/adelmonte-terminal.png"
+  done
+  install -d "$pkgdir/usr/share/terminfo"
+  tic -x -o "$pkgdir/usr/share/terminfo" packaging/xterm-kitty.terminfo
   install -Dm644 config.example.toml "$pkgdir/usr/share/doc/$pkgname/config.example.toml"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
 }

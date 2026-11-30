@@ -34,6 +34,8 @@ pub struct Attrs {
     pub bg: Color,
     pub ul: Color,
     pub flags: u16,
+    /// OSC 8 hyperlink: an index into `Term::links` plus one, 0 for none.
+    pub link: u32,
 }
 
 impl Attrs {
@@ -46,28 +48,62 @@ impl Attrs {
     }
 }
 
+/// A block of cells holding one run of text drawn at a different size
+/// (the text sizing protocol, OSC 66). Every cell of the block carries one,
+/// with its own offset; the text lives in the top left cell.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Multi {
+    /// Scale (1 to 7): the block is `scale` rows tall.
+    pub scale: u8,
+    /// Block width in columns.
+    pub cols: u8,
+    /// Fractional scale numerator and denominator on top of `scale`.
+    pub num: u8,
+    pub den: u8,
+    /// Vertical alignment: 0 top, 1 bottom, 2 centered.
+    pub valign: u8,
+    /// Horizontal alignment: 0 left, 1 right, 2 centered.
+    pub halign: u8,
+    /// This cell's offset from the top left cell.
+    pub dx: u8,
+    pub dy: u8,
+}
+
+impl Multi {
+    pub fn is_origin(&self) -> bool {
+        self.dx == 0 && self.dy == 0
+    }
+
+    /// The size the text is drawn at, relative to normal.
+    pub fn font_scale(&self) -> f32 {
+        let frac = if self.num > 0 && self.den > self.num { self.num as f32 / self.den as f32 } else { 1.0 };
+        self.scale as f32 * frac
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct Cell {
     pub c: char,
     pub attrs: Attrs,
     /// Combining characters drawn on top of `c`.
     pub extra: Option<Box<String>>,
+    pub multi: Option<Box<Multi>>,
 }
 
 impl Default for Cell {
     fn default() -> Cell {
-        Cell { c: ' ', attrs: Attrs::default(), extra: None }
+        Cell { c: ' ', attrs: Attrs::default(), extra: None, multi: None }
     }
 }
 
 impl Cell {
     /// An erased cell: blank, keeping only the background (BCE).
     pub fn blank(bg: Color) -> Cell {
-        Cell { c: ' ', attrs: Attrs { bg, ..Attrs::default() }, extra: None }
+        Cell { c: ' ', attrs: Attrs { bg, ..Attrs::default() }, extra: None, multi: None }
     }
 
     pub fn is_blank(&self) -> bool {
-        self.c == ' ' && self.extra.is_none() && self.attrs == Attrs::default()
+        self.c == ' ' && self.extra.is_none() && self.multi.is_none() && self.attrs == Attrs::default()
     }
 }
 
@@ -94,7 +130,7 @@ impl Row {
     pub fn text(&self, from: usize, to: usize) -> String {
         let mut s = String::new();
         for cell in self.cells.iter().take(to).skip(from) {
-            if cell.attrs.flags & flags::SPACER != 0 {
+            if cell.attrs.flags & flags::SPACER != 0 || cell.multi.as_ref().is_some_and(|m| !m.is_origin()) {
                 continue;
             }
             s.push(cell.c);

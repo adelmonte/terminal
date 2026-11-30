@@ -4,6 +4,9 @@
 
 # shell = "/usr/bin/fish"   # default: $SHELL
 scrollback-lines = 10000
+# Layouts next-layout cycles through; the first is where new tabs start.
+# splits | vertical | horizontal | grid | stack (kitty's, same behavior)
+enabled-layouts = ["splits", "vertical", "horizontal", "grid", "stack"]
 
 [font]
 family = "monospace"        # a fontconfig family name
@@ -16,7 +19,9 @@ adjust-line-height = 0      # device pixels added to the cell height (may be neg
 adjust-column-width = 0     # device pixels added to the cell width
 
 [window]
-padding = 2                 # logical pixels around the text
+padding = 2                 # logical pixels between the text and the border of each window
+margin = 0                  # logical pixels outside the border of each window
+border-width = 1.0          # logical pixels; borders show while a tab has several windows
 opacity = 1.0               # background opacity, 0 to 1
 width = 640                 # initial size, until the compositor picks one
 height = 400
@@ -27,11 +32,17 @@ height = 400
 shape = "block"             # block | beam | underline (programs may change it)
 blink-interval = 0.5        # seconds per phase, 0 = no blinking
 stop-blinking-after = 15.0  # seconds without input
+blink-ease = false          # fade in and out instead of switching on and off
+trail = 0                   # ms the cursor must rest before a jump leaves a trail; 0 = no trail
+trail-decay = [0.1, 0.4]    # seconds the trail's leading and trailing edges take to catch up
+trail-start-threshold = 2.0 # shortest jump, in cells, that leaves a trail
 
 [mouse]
 copy-on-select = false      # copy selected text to the clipboard right away
 wheel-scroll-multiplier = 5.0
 touch-scroll-multiplier = 1.0
+shift-overrides-grab = true # shift+click selects text even when a program takes the mouse
+focus-follows-mouse = false # the window under the pointer takes the keyboard focus
 
 [colors]
 # foreground = "#dddddd"
@@ -40,6 +51,15 @@ touch-scroll-multiplier = 1.0
 # selection-background = "#fffacd"
 # cursor = "#cccccc"
 # cursor-text = "#111111"
+# url = "#0087bd"                    # underline of a hovered link; default the foreground
+# active-border = "#00ff00"
+# inactive-border = "#cccccc"
+# bell-border = "#ff5a00"            # a window that rang the bell while not focused
+# active-tab-foreground = "#000000"
+# active-tab-background = "#eeeeee"
+# inactive-tab-foreground = "#444444"
+# inactive-tab-background = "#999999"
+# tab-bar-background = "#000000"     # default the background
 
 [colors.palette]
 0 = "#000000"
@@ -60,6 +80,26 @@ touch-scroll-multiplier = 1.0
 15 = "#ffffff"
 # Entries 16-255 default to the xterm color cube and gray ramp.
 
+[links]
+detect-urls = true          # also find URLs in plain text, not just OSC 8 hyperlinks
+open-command = ["xdg-open"] # a clicked link's URL (or a local file:// path) is appended
+
+[tab-bar]
+edge = "top"                # top | bottom
+powerline-style = "angled"  # angled | slanted
+min-tabs = 2                # fewest tabs that show the bar
+bell-symbol = "🔔 "          # before the title of a tab whose windows rang the bell
+activity-symbol = ""        # before the title of a tab with new output
+
+[bell]
+command = []                # run on BEL, e.g. ["pw-play", "/usr/share/sounds/freedesktop/stereo/bell.oga"]
+
+[scrollbar]
+mode = "scrolled"           # scrolled (only while scrolled back) | always | never
+width = 4.0                 # logical pixels
+min-handle-height = 2.0     # lines
+opacity = 0.5               # the handle has the foreground color
+
 [keys]
 # Default bindings; map a key to "none" to pass it to the program instead.
 # "ctrl+shift+c" = "copy"
@@ -77,3 +117,43 @@ touch-scroll-multiplier = 1.0
 # "ctrl+shift+plus" = "increase-font-size"
 # "ctrl+shift+minus" = "decrease-font-size"
 # "ctrl+shift+backspace" = "reset-font-size"
+# kitty's window (pane), tab and layout actions and default keys:
+# "ctrl+shift+enter" = "new-window"
+# "ctrl+shift+n" = "new-os-window"
+# "ctrl+shift+w" = "close-window"
+# "ctrl+shift+bracketright" = "next-window"
+# "ctrl+shift+bracketleft" = "previous-window"
+# "ctrl+shift+f" = "move-window-forward"
+# "ctrl+shift+b" = "move-window-backward"
+# "ctrl+shift+grave" = "move-window-to-top"
+# "ctrl+shift+1" = "nth-window 1"      # ... through "ctrl+shift+0" = "nth-window 10"
+# "ctrl+shift+l" = "next-layout"
+# "ctrl+shift+t" = "new-tab"
+# "ctrl+shift+q" = "close-tab"
+# "ctrl+shift+right" = "next-tab"
+# "ctrl+tab" = "next-tab"
+# "ctrl+shift+left" = "previous-tab"
+# "ctrl+shift+tab" = "previous-tab"
+# "ctrl+shift+period" = "move-tab-forward"
+# "ctrl+shift+comma" = "move-tab-backward"
+# "ctrl+shift+alt+t" = "set-tab-title"
+# "ctrl+shift+r" = "start-resizing-window"   # then w, n, t, s, r; Esc when done
+#
+# Also available: "neighboring-window left|right|up|down",
+# "move-window left|right|up|down", "resize-window narrower|wider|taller|shorter [cells]",
+# "resize-window reset", "goto-tab N", the "-with-cwd" forms of new-window,
+# new-tab and new-os-window (the active window's directory, or its ssh command
+# again), and "launch" with --type=window|tab|os-window|overlay,
+# --location=after|split|vsplit|hsplit (split: along the window's longer side),
+# --cwd=current and optionally a command ("launch --type=overlay htop").
+# Drag the space between windows to resize them.
+
+# How clicked links open, by URL scheme and file type (from `file`); the first
+# match wins and links.open-command handles the rest. ${URL}, ${FILE_PATH} and
+# ${FILE} are replaced in each argument; overlay = true runs it over the window
+# the link was clicked in until it exits, window = true in a new terminal window.
+# [[open-actions]]
+# protocol = ["file"]
+# mime = ["text/*", "application/json"]
+# command = ["bat", "--paging=always", "${FILE_PATH}"]
+# overlay = true

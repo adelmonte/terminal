@@ -155,12 +155,12 @@ impl Fonts {
         Some((PathBuf::from(m.filename().ok()?), m.face_index().unwrap_or(0).max(0) as usize))
     }
 
-    /// Rasterizes a glyph; `cells` is how many cells it may span (color
-    /// glyphs are scaled down to fit).
-    pub fn rasterize(&mut self, key: GlyphKey, cells: u32) -> Option<GlyphImage> {
+    /// Rasterizes a glyph at `scale` times the font size; `cells` is how
+    /// many cells it may span (color glyphs are scaled down to fit).
+    pub fn rasterize(&mut self, key: GlyphKey, cells: u32, scale: f32) -> Option<GlyphImage> {
         let face = self.faces.get(key.face as usize)?;
         let font = face.font();
-        let mut scaler = self.ctx.builder(font).size(self.px).hint(true).build();
+        let mut scaler = self.ctx.builder(font).size(self.px * scale).hint(true).build();
         let image = Render::new(&[
             Source::ColorOutline(0),
             Source::ColorBitmap(StrikeWith::BestFit),
@@ -174,12 +174,14 @@ impl Fonts {
         if color {
             premultiply(&mut g.data);
             let m = self.metrics;
-            let max_w = m.cell_w * cells;
-            if g.height > m.cell_h || g.width > max_w {
-                let f = (m.cell_h as f32 / g.height as f32).min(max_w as f32 / g.width as f32);
+            let max_w = (m.cell_w as f32 * cells as f32 * scale) as u32;
+            let max_h = (m.cell_h as f32 * scale) as u32;
+            let baseline = (m.baseline as f32 * scale) as i32;
+            if g.height > max_h || g.width > max_w {
+                let f = (max_h as f32 / g.height as f32).min(max_w as f32 / g.width as f32);
                 g = downscale(&g, f);
                 g.left = ((max_w as i32 - g.width as i32) / 2).max(0);
-                g.top = m.baseline - (m.cell_h as i32 - g.height as i32) / 2;
+                g.top = baseline - (max_h as i32 - g.height as i32) / 2;
             }
         } else if image.content == Content::SubpixelMask {
             g.data = g.data.chunks_exact(4).map(|p| p[1]).collect();

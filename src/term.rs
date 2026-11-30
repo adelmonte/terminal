@@ -1,9 +1,17 @@
 //! Terminal state: the screens, cursor and modes, driven by `vte`.
 
+use std::collections::HashMap;
+
 use unicode_width::UnicodeWidthChar;
 use vte::{Params, Perform};
 
-use crate::grid::{flags, Attrs, Cell, Color, Grid, Row};
+use crate::graphics::{self, Graphics};
+use crate::grid::{flags, Attrs, Cell, Color, Grid, Multi, Row};
+
+/// Longest APC string (a graphics command chunk) accepted.
+const APC_MAX: usize = 64 << 20;
+/// Depth of each screen's keyboard protocol flag stack.
+const KBD_STACK: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum MouseMode {
@@ -61,6 +69,10 @@ pub struct Modes {
     pub mouse: MouseMode,
     pub mouse_sgr: bool,
     pub sync: bool,
+    /// 2048: report size changes in-band.
+    pub in_band_resize: bool,
+    /// 2031: report color scheme changes.
+    pub color_scheme: bool,
 }
 
 impl Default for Modes {
@@ -78,6 +90,8 @@ impl Default for Modes {
             mouse: MouseMode::None,
             mouse_sgr: false,
             sync: false,
+            in_band_resize: false,
+            color_scheme: false,
         }
     }
 }
@@ -123,11 +137,15 @@ pub enum Event {
     Bell,
     /// OSC 52: put this text on the clipboard.
     Clipboard(String),
+    /// OSC 72 (drag and drop): metadata and payload.
+    Dnd(String, String),
+    /// OSC 9, 99 or 777: a desktop notification.
+    Notify { title: String, body: String },
 }
 
 /// A point in the scrollback-backed buffer: `line` counts from the first
 /// row ever kept (see `Grid::dropped`).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct Point {
     pub line: u64,
     pub col: usize,
@@ -173,10 +191,22 @@ pub struct Term {
     /// Bytes to send back to the program (replies to queries).
     pub replies: Vec<u8>,
     pub events: Vec<Event>,
+    /// An OSC 99 notification still arriving in chunks: id, title, body.
+    notification: Option<(String, String, String)>,
     /// Cell size in pixels, for `CSI 14/16 t` replies.
     pub cell_px: (u32, u32),
     last_char: Option<char>,
     pub dirty: bool,
+    pub graphics: Graphics,
+    /// An APC string being collected, and bytes held back from the last
+    /// feed (an ESC that may start one).
+    apc: Option<Vec<u8>>,
+    carry: Vec<u8>,
+    /// Kitty keyboard protocol flag stacks, main and alternate screen.
+    kbd: [Vec<u8>; 2],
+    /// OSC 8 hyperlink targets; cells refer to them by index plus one.
+    pub links: Vec<String>,
+    link_ids: HashMap<(String, String), u32>,
 }
 
 impl Term {
@@ -206,10 +236,28 @@ impl Term {
             selection: None,
             replies: Vec::new(),
             events: Vec::new(),
+            notification: None,
             cell_px: (8, 16),
             last_char: None,
             dirty: true,
+            graphics: Graphics::default(),
+            apc: None,
+            carry: Vec::new(),
+            kbd: [Vec::new(), Vec::new()],
+            links: Vec::new(),
+            link_ids: HashMap::new(),
         }
+    }
+
+    /// The active kitty keyboard protocol flags.
+    pub fn kbd_flags(&self) -> u8 {
+        self.kbd[self.alt_active as usize].last().copied().unwrap_or(0)
+    }
+
+    /// Stable line of screen row 0 of the active screen.
+    fn screen_top(&self) -> u64 {
+        let g = self.grid();
+        g.dropped + g.history() as u64
     }
 
     pub fn grid(&self) -> &Grid {
@@ -260,16 +308,21 @@ impl Term {
             return;
         }
         let pos = (self.cursor.x.min(self.cols - 1), self.cursor.y);
+        let main_line = |g: &Grid, y: usize| g.dropped as i64 + (g.history() + y) as i64;
         if self.alt_active {
             self.alt.resize_plain(cols, rows);
             let saved = (self.saved.x, self.saved.y);
+            let before = main_line(&self.main, saved.1);
             let (x, y) = self.main.resize_reflow(cols, rows, saved);
+            self.graphics.shift(false, main_line(&self.main, y) - before);
             self.saved.x = x;
             self.saved.y = y;
             self.cursor.x = pos.0.min(cols - 1);
             self.cursor.y = pos.1.min(rows - 1);
         } else {
+            let before = main_line(&self.main, pos.1);
             let (x, y) = self.main.resize_reflow(cols, rows, pos);
+            self.graphics.shift(false, main_line(&self.main, y) - before);
             self.alt.resize_plain(cols, rows);
             self.cursor.x = x;
             self.cursor.y = y;
@@ -283,6 +336,39 @@ impl Term {
         self.scroll = 0;
         self.selection = None;
         self.dirty = true;
+        if self.modes.in_band_resize {
+            self.report_size();
+        }
+    }
+
+    fn report_size(&mut self) {
+        let (cw, ch) = self.cell_px;
+        let s = format!("\x1b[48;{};{};{};{}t", self.rows, self.cols, self.rows as u32 * ch, self.cols as u32 * cw);
+        self.reply(&s);
+    }
+
+    /// Scrolls rows `top..=bottom` up by `n`, into the history when that
+    /// is the whole screen and `keep` is set. Images move along.
+    fn scroll_up(&mut self, top: usize, bottom: usize, n: usize, keep: bool) {
+        let bg = self.cursor.attrs.bg;
+        let alt = self.alt_active;
+        let into_history = top == 0 && bottom + 1 == self.rows && keep && self.grid().max_history > 0;
+        let base = self.screen_top();
+        self.grid_mut().scroll_up(top, bottom, n, bg, keep);
+        if into_history {
+            let first = self.grid().dropped;
+            self.graphics.trim(alt, first);
+        } else {
+            self.graphics.scroll(alt, base + top as u64, base + bottom as u64, n as i64);
+        }
+    }
+
+    fn scroll_down(&mut self, top: usize, bottom: usize, n: usize) {
+        let bg = self.cursor.attrs.bg;
+        let alt = self.alt_active;
+        let base = self.screen_top();
+        self.grid_mut().scroll_down(top, bottom, n, bg);
+        self.graphics.scroll(alt, base + top as u64, base + bottom as u64, -(n as i64));
     }
 
     fn saved_mut(&mut self) -> &mut Cursor {
@@ -296,10 +382,10 @@ impl Term {
     fn linefeed(&mut self) {
         self.cursor.pending_wrap = false;
         if self.cursor.y == self.bottom {
-            let (top, bottom, bg) = (self.top, self.bottom, self.cursor.attrs.bg);
+            let (top, bottom) = (self.top, self.bottom);
             let alt = self.alt_active;
             let before = self.grid().history();
-            self.grid_mut().scroll_up(top, bottom, 1, bg, !alt);
+            self.scroll_up(top, bottom, 1, !alt);
             // Keep a scrolled-back view still while output arrives.
             if self.scroll > 0 && self.grid().history() > before {
                 self.scroll = (self.scroll + 1).min(self.grid().history());
@@ -312,17 +398,22 @@ impl Term {
     fn reverse_index(&mut self) {
         self.cursor.pending_wrap = false;
         if self.cursor.y == self.top {
-            let (top, bottom, bg) = (self.top, self.bottom, self.cursor.attrs.bg);
-            self.grid_mut().scroll_down(top, bottom, 1, bg);
+            let (top, bottom) = (self.top, self.bottom);
+            self.scroll_down(top, bottom, 1);
         } else if self.cursor.y > 0 {
             self.cursor.y -= 1;
         }
     }
 
-    /// Clears the other half of a wide character that `x` is part of.
+    /// Clears the other half of a wide character that `x` is part of, or
+    /// the rest of a multicell block.
     fn break_wide(&mut self, y: usize, x: usize) {
         let cols = self.cols;
         let blank = self.blank();
+        if let Some(m) = self.grid_mut().row_mut(y).cells[x].multi.as_deref().copied() {
+            self.break_multi(y, x, m);
+            return;
+        }
         let row = self.grid_mut().row_mut(y);
         let f = row.cells[x].attrs.flags;
         if f & flags::SPACER != 0 && x > 0 {
@@ -331,6 +422,25 @@ impl Term {
         } else if f & flags::WIDE != 0 && x + 1 < cols {
             row.cells[x + 1] = blank.clone();
             row.cells[x] = blank;
+        }
+    }
+
+    /// Blanks every cell of the multicell block that (x, y) belongs to.
+    fn break_multi(&mut self, y: usize, x: usize, m: Multi) {
+        let (ox, oy) = (x.saturating_sub(m.dx as usize), y as isize - m.dy as isize);
+        let blank = self.blank();
+        let (cols, rows) = (self.cols, self.rows);
+        for dy in 0..m.scale as isize {
+            let yy = oy + dy;
+            if yy < 0 || yy >= rows as isize {
+                continue;
+            }
+            let row = self.grid_mut().row_mut(yy as usize);
+            for xx in ox..(ox + m.cols as usize).min(cols) {
+                if row.cells[xx].multi.is_some() {
+                    row.cells[xx] = blank.clone();
+                }
+            }
         }
     }
 
@@ -378,10 +488,10 @@ impl Term {
         attrs.flags &= !(flags::WIDE | flags::SPACER);
         let row = self.grid_mut().row_mut(y);
         if width == 2 {
-            row.cells[x] = Cell { c, attrs: Attrs { flags: attrs.flags | flags::WIDE, ..attrs }, extra: None };
-            row.cells[x + 1] = Cell { c: ' ', attrs: Attrs { flags: attrs.flags | flags::SPACER, ..attrs }, extra: None };
+            row.cells[x] = Cell { c, attrs: Attrs { flags: attrs.flags | flags::WIDE, ..attrs }, ..Cell::default() };
+            row.cells[x + 1] = Cell { c: ' ', attrs: Attrs { flags: attrs.flags | flags::SPACER, ..attrs }, ..Cell::default() };
         } else {
-            row.cells[x] = Cell { c, attrs, extra: None };
+            row.cells[x] = Cell { c, attrs, ..Cell::default() };
         }
         self.last_char = Some(c);
         if x + width >= cols {
@@ -426,6 +536,11 @@ impl Term {
         if to < self.cols {
             self.break_wide(y, to - 1);
         }
+        for x in from..to {
+            if let Some(m) = self.grid_mut().row_mut(y).cells[x].multi.as_deref().copied() {
+                self.break_multi(y, x, m);
+            }
+        }
         let row = self.grid_mut().row_mut(y);
         for cell in &mut row.cells[from..to] {
             *cell = blank.clone();
@@ -433,10 +548,9 @@ impl Term {
     }
 
     fn clear_row(&mut self, y: usize) {
-        let blank = self.blank();
-        let row = self.grid_mut().row_mut(y);
-        row.cells.fill(blank);
-        row.wrapped = false;
+        let cols = self.cols;
+        self.erase_cells(y, 0, cols);
+        self.grid_mut().row_mut(y).wrapped = false;
     }
 
     fn erase_display(&mut self, mode: u16) {
@@ -461,10 +575,11 @@ impl Term {
                 if !self.alt_active {
                     let used = (0..self.rows).rev().find(|&r| !self.main.row(r).cells.iter().all(Cell::is_blank));
                     if let Some(last) = used {
-                        let bg = self.cursor.attrs.bg;
                         let rows = self.rows;
-                        self.main.scroll_up(0, rows - 1, last + 1, bg, true);
+                        self.scroll_up(0, rows - 1, last + 1, true);
                     }
+                } else {
+                    self.graphics.clear(true, 0);
                 }
                 for yy in 0..self.rows {
                     self.clear_row(yy);
@@ -472,6 +587,8 @@ impl Term {
             }
             3 => {
                 self.grid_mut().clear_history();
+                let (alt, first) = (self.alt_active, self.grid().dropped);
+                self.graphics.trim(alt, first);
                 self.scroll = 0;
                 self.selection = None;
             }
@@ -498,6 +615,7 @@ impl Term {
                 self.cursor = self.saved;
             }
         }
+        self.graphics.clear(true, 0);
         self.scroll = 0;
         self.selection = None;
     }
@@ -552,6 +670,13 @@ impl Term {
             1049 => self.set_alt(on, true, true),
             2004 => self.modes.bracketed_paste = on,
             2026 => self.modes.sync = on,
+            2031 => self.modes.color_scheme = on,
+            2048 => {
+                self.modes.in_band_resize = on;
+                if on {
+                    self.report_size();
+                }
+            }
             _ => {}
         }
     }
@@ -580,20 +705,24 @@ impl Term {
             47 | 1047 | 1049 => b(self.alt_active),
             2004 => b(self.modes.bracketed_paste),
             2026 => b(self.modes.sync),
+            2031 => b(self.modes.color_scheme),
+            2048 => b(self.modes.in_band_resize),
             _ => 0,
         }
     }
 
     fn sgr(&mut self, params: &Params) {
         let mut it = params.iter().peekable();
+        // SGR leaves the hyperlink alone.
+        let link = self.cursor.attrs.link;
         if params.is_empty() {
-            self.cursor.attrs = Attrs::default();
+            self.cursor.attrs = Attrs { link, ..Attrs::default() };
             return;
         }
         let a = &mut self.cursor.attrs;
         while let Some(p) = it.next() {
             match p[0] {
-                0 => *a = Attrs::default(),
+                0 => *a = Attrs { link, ..Attrs::default() },
                 1 => a.flags |= flags::BOLD,
                 2 => a.flags |= flags::DIM,
                 3 => a.flags |= flags::ITALIC,
@@ -651,6 +780,43 @@ impl Term {
 
     fn reply(&mut self, s: &str) {
         self.replies.extend_from_slice(s.as_bytes());
+    }
+
+    /// kitty's OSC 99: `99;key=value:...;payload`, the title and body
+    /// possibly in several chunks (d=0 until the last), base64 with e=1.
+    fn notification_chunk(&mut self, params: &[&[u8]]) {
+        let meta = params.get(1).map(|p| String::from_utf8_lossy(p).into_owned()).unwrap_or_default();
+        let payload = params.get(2..).map(|p| p.join(&b';')).unwrap_or_default();
+        let (mut id, mut done, mut part, mut b64) = (String::new(), true, "title".to_string(), false);
+        for kv in meta.split(':') {
+            match kv.split_once('=') {
+                Some(("i", v)) => id = v.to_string(),
+                Some(("d", v)) => done = v != "0",
+                Some(("p", v)) => part = v.to_string(),
+                Some(("e", v)) => b64 = v == "1",
+                _ => {}
+            }
+        }
+        let text = if b64 { base64_decode(&payload).unwrap_or_default() } else { payload };
+        let text = String::from_utf8_lossy(&text).into_owned();
+        let pending = match self.notification.take() {
+            Some(n) if n.0 == id => n,
+            _ => (id, String::new(), String::new()),
+        };
+        let (id, mut title, mut body) = pending;
+        match part.as_str() {
+            "title" => title.push_str(&text),
+            "body" => body.push_str(&text),
+            _ => return,
+        }
+        if !done {
+            self.notification = Some((id, title, body));
+        } else if !title.is_empty() || !body.is_empty() {
+            if title.is_empty() {
+                title = std::mem::take(&mut body);
+            }
+            self.events.push(Event::Notify { title, body });
+        }
     }
 
     fn osc_color(&mut self, which: &str, value: &[u8], rgb: Rgb) -> Option<Rgb> {
@@ -738,6 +904,51 @@ impl Term {
         }
     }
 
+    /// The screen's text (`all`: with the scrollback), wrapped lines joined,
+    /// as kitty's `get-text` gives it.
+    pub fn text(&self, all: bool) -> String {
+        let g = self.grid();
+        let total = g.history() + g.rows;
+        let start = if all { 0 } else { g.history() };
+        let mut out = String::new();
+        for i in start..total {
+            let Some(row) = g.line(i) else { continue };
+            let text = row.text(0, self.cols);
+            if row.wrapped && i + 1 < total {
+                out.push_str(&text);
+            } else {
+                out.push_str(text.trim_end());
+                out.push('\n');
+            }
+        }
+        let len = out.trim_end_matches('\n').len();
+        out.truncate(len);
+        out.push('\n');
+        out
+    }
+
+    /// A hash of the selected cells, to see whether output changed them.
+    fn selection_hash(&self) -> Option<u64> {
+        use std::hash::{Hash, Hasher};
+        let sel = self.selection?;
+        let (a, b) = self.selection_bounds(&sel);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (self.alt_active, a, b).hash(&mut h);
+        for line in a.line..=b.line {
+            let Some(row) = self.row_at(line) else {
+                line.hash(&mut h);
+                continue;
+            };
+            let from = if line == a.line { a.col } else { 0 };
+            let to = if line == b.line { b.col + 1 } else { row.cells.len() };
+            for cell in row.cells.get(from..to.min(row.cells.len())).unwrap_or(&[]) {
+                cell.c.hash(&mut h);
+            }
+            row.wrapped.hash(&mut h);
+        }
+        Some(h.finish())
+    }
+
     pub fn selection_text(&self) -> Option<String> {
         let sel = self.selection?;
         let (a, b) = self.selection_bounds(&sel);
@@ -759,10 +970,311 @@ impl Term {
         Some(out)
     }
 
+    /// Feeds program output. APC strings (graphics commands), which vte
+    /// drops, are taken out first.
     pub fn feed(&mut self, parser: &mut vte::Parser, bytes: &[u8]) {
-        parser.advance(self, bytes);
+        let before = self.selection_hash();
+        self.feed_bytes(parser, bytes);
+        if before.is_some() && self.selection_hash() != before {
+            self.selection = None;
+        }
         self.dirty = true;
     }
+
+    fn feed_bytes(&mut self, parser: &mut vte::Parser, bytes: &[u8]) {
+        let joined;
+        let mut bytes = bytes;
+        if !self.carry.is_empty() {
+            let mut v = std::mem::take(&mut self.carry);
+            v.extend_from_slice(bytes);
+            joined = v;
+            bytes = &joined;
+        }
+        while !bytes.is_empty() {
+            if let Some(apc) = &mut self.apc {
+                match bytes.iter().position(|&b| b == 0x1b) {
+                    Some(i) if i + 1 == bytes.len() => {
+                        apc.extend_from_slice(&bytes[..i]);
+                        self.carry.push(0x1b);
+                        break;
+                    }
+                    Some(i) if bytes[i + 1] == b'\\' => {
+                        apc.extend_from_slice(&bytes[..i]);
+                        let data = self.apc.take().unwrap_or_default();
+                        self.apc_dispatch(&data);
+                        bytes = &bytes[i + 2..];
+                    }
+                    Some(i) => {
+                        // A stray ESC ends the string; the rest is not part of it.
+                        self.apc = None;
+                        bytes = &bytes[i..];
+                    }
+                    None => {
+                        if apc.len() + bytes.len() > APC_MAX {
+                            self.apc = None;
+                        } else {
+                            apc.extend_from_slice(bytes);
+                        }
+                        break;
+                    }
+                }
+                continue;
+            }
+            let mut start = None;
+            let mut held = false;
+            for (i, _) in bytes.iter().enumerate().filter(|(_, b)| **b == 0x1b) {
+                match bytes.get(i + 1) {
+                    None => {
+                        held = true;
+                        start = Some(i);
+                        break;
+                    }
+                    Some(b'_') => {
+                        start = Some(i);
+                        break;
+                    }
+                    Some(_) => {}
+                }
+            }
+            match start {
+                Some(i) if held => {
+                    parser.advance(self, &bytes[..i]);
+                    self.carry.push(0x1b);
+                    break;
+                }
+                Some(i) => {
+                    parser.advance(self, &bytes[..i]);
+                    // Ends whatever string or sequence vte was in, as the ESC would have.
+                    parser.advance(self, b"\x1b\\");
+                    self.apc = Some(Vec::new());
+                    bytes = &bytes[i + 2..];
+                }
+                None => {
+                    parser.advance(self, bytes);
+                    break;
+                }
+            }
+        }
+    }
+
+    fn apc_dispatch(&mut self, data: &[u8]) {
+        let Some(body) = data.strip_prefix(b"G") else { return };
+        let ctx = graphics::Ctx {
+            line: self.screen_top() + self.cursor.y as u64,
+            col: self.cursor.x.min(self.cols - 1),
+            top: self.screen_top(),
+            rows: self.rows,
+            cell: self.cell_px,
+            alt: self.alt_active,
+        };
+        let out = self.graphics.command(body, &ctx);
+        if let Some(r) = out.reply {
+            self.reply(&r);
+        }
+        if let Some((cols, rows)) = out.advance {
+            for _ in 1..rows {
+                self.linefeed();
+            }
+            self.cursor.x = (self.cursor.x + cols as usize).min(self.cols - 1);
+            self.cursor.pending_wrap = false;
+        }
+    }
+
+    fn link_index(&mut self, id: &str, uri: String) -> u32 {
+        let id = id.split(':').find_map(|kv| kv.strip_prefix("id=")).unwrap_or("").to_string();
+        if let Some(&i) = self.link_ids.get(&(id.clone(), uri.clone())) {
+            return i;
+        }
+        self.links.push(uri.clone());
+        let i = self.links.len() as u32;
+        self.link_ids.insert((id, uri), i);
+        i
+    }
+
+    /// The link under `p`: an OSC 8 hyperlink, or a URL in the text.
+    pub fn link_at(&self, p: Point) -> Option<(String, LinkSpan)> {
+        let cell = self.row_at(p.line)?.cells.get(p.col)?;
+        if cell.attrs.link != 0 {
+            let uri = self.links.get(cell.attrs.link as usize - 1)?.clone();
+            return Some((uri, LinkSpan::Id(cell.attrs.link)));
+        }
+        // The logical line around p, cell by cell.
+        let mut first = p.line;
+        while first > 0 && self.row_at(first - 1).is_some_and(|r| r.wrapped) {
+            first -= 1;
+        }
+        let mut chars: Vec<(char, Point)> = Vec::new();
+        let mut line = first;
+        while let Some(row) = self.row_at(line) {
+            for (col, c) in row.cells.iter().enumerate().take(self.cols) {
+                if c.attrs.flags & flags::SPACER == 0 {
+                    chars.push((c.c, Point { line, col }));
+                }
+            }
+            if !row.wrapped || line - first > 64 {
+                break;
+            }
+            line += 1;
+        }
+        let at = chars.iter().position(|&(_, q)| q.line == p.line && q.col >= p.col)?;
+        let is_url_char = |c: char| !c.is_whitespace() && !"<>\"'`{}|\\^".contains(c) && c != '\0';
+        if !is_url_char(chars[at].0) {
+            return None;
+        }
+        let mut s = at;
+        while s > 0 && is_url_char(chars[s - 1].0) {
+            s -= 1;
+        }
+        let mut e = at + 1;
+        while e < chars.len() && is_url_char(chars[e].0) {
+            e += 1;
+        }
+        let token: String = chars[s..e].iter().map(|c| c.0).collect();
+        let (start, len) = find_url(&token)?;
+        let (from, to) = (s + token[..start].chars().count(), s + token[..start + len].chars().count());
+        if at < from || at >= to {
+            return None;
+        }
+        let url: String = chars[from..to].iter().map(|c| c.0).collect();
+        Some((url, LinkSpan::Range(chars[from].1, chars[to - 1].1)))
+    }
+
+    /// OSC 66: text drawn larger, or in a block of a given width.
+    fn text_sizing(&mut self, meta: &[u8], text: &str) {
+        let mut m = Multi { scale: 1, cols: 0, num: 0, den: 0, valign: 0, halign: 0, dx: 0, dy: 0 };
+        for kv in meta.split(|&b| b == b':') {
+            let Some(eq) = kv.iter().position(|&b| b == b'=') else { continue };
+            let Some(v) = std::str::from_utf8(&kv[eq + 1..]).ok().and_then(|v| v.parse::<u8>().ok()) else { continue };
+            match &kv[..eq] {
+                b"s" => m.scale = v.clamp(1, 7),
+                b"w" => m.cols = v.min(7),
+                b"n" => m.num = v.min(15),
+                b"d" => m.den = v.min(15),
+                b"v" => m.valign = v.min(2),
+                b"h" => m.halign = v.min(2),
+                _ => {}
+            }
+        }
+        let text: String = text.chars().filter(|c| !c.is_control()).take(4096).collect();
+        if text.is_empty() {
+            return;
+        }
+        if m.cols > 0 {
+            let w = m.cols;
+            self.place_multi(&text, Multi { cols: w * m.scale, ..m });
+            return;
+        }
+        if m.scale == 1 && m.font_scale() == 1.0 {
+            for c in text.chars() {
+                self.print_char(c);
+            }
+            return;
+        }
+        // Without a width each character gets a block of its own.
+        let mut chars = text.chars().peekable();
+        while let Some(c) = chars.next() {
+            let w = c.width().unwrap_or(0);
+            if w == 0 {
+                continue;
+            }
+            let mut cluster = c.to_string();
+            while let Some(&z) = chars.peek().filter(|z| z.width() == Some(0)) {
+                cluster.push(z);
+                chars.next();
+            }
+            self.place_multi(&cluster, Multi { cols: w as u8 * m.scale, ..m });
+        }
+    }
+
+    fn place_multi(&mut self, text: &str, m: Multi) {
+        let (cols, rows) = (m.cols as usize, m.scale as usize);
+        if cols > self.cols || rows > self.rows {
+            return;
+        }
+        if self.cursor.pending_wrap && self.modes.autowrap {
+            let y = self.cursor.y;
+            self.grid_mut().row_mut(y).wrapped = true;
+            self.cursor.x = 0;
+            self.linefeed();
+        }
+        if self.cursor.x + cols > self.cols {
+            if !self.modes.autowrap {
+                return;
+            }
+            let y = self.cursor.y;
+            self.grid_mut().row_mut(y).wrapped = true;
+            self.cursor.x = 0;
+            self.linefeed();
+        }
+        if self.cursor.y + rows > self.rows {
+            let n = self.cursor.y + rows - self.rows;
+            let rows_total = self.rows;
+            let alt = self.alt_active;
+            self.scroll_up(0, rows_total - 1, n, !alt);
+            self.cursor.y -= n;
+        }
+        let (x, y) = (self.cursor.x, self.cursor.y);
+        for dy in 0..rows {
+            for dx in 0..cols {
+                self.break_wide(y + dy, x + dx);
+            }
+        }
+        let mut attrs = self.cursor.attrs;
+        attrs.flags &= !(flags::WIDE | flags::SPACER);
+        let mut chars = text.chars();
+        let first = chars.next().unwrap_or(' ');
+        let rest: String = chars.collect();
+        for dy in 0..rows {
+            let row = self.grid_mut().row_mut(y + dy);
+            for dx in 0..cols {
+                let origin = dx == 0 && dy == 0;
+                row.cells[x + dx] = Cell {
+                    c: if origin { first } else { ' ' },
+                    attrs,
+                    extra: (origin && !rest.is_empty()).then(|| Box::new(rest.clone())),
+                    multi: Some(Box::new(Multi { dx: dx as u8, dy: dy as u8, ..m })),
+                };
+            }
+        }
+        if x + cols >= self.cols {
+            self.cursor.x = self.cols - 1;
+            self.cursor.pending_wrap = true;
+        } else {
+            self.cursor.x = x + cols;
+        }
+    }
+}
+
+/// Which cells a hovered link covers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LinkSpan {
+    Id(u32),
+    Range(Point, Point),
+}
+
+const URL_PREFIXES: &[&str] = &[
+    "https://", "http://", "file://", "ftp://", "ftps://", "sftp://", "ssh://", "git://", "gemini://", "gopher://",
+    "irc://", "ircs://", "mailto:", "news:",
+];
+
+/// Finds a URL in a run of non-blank text: its byte offset and length.
+fn find_url(token: &str) -> Option<(usize, usize)> {
+    let start = URL_PREFIXES.iter().filter_map(|p| token.find(p).map(|i| (i, p.len()))).min()?;
+    let url = &token[start.0..];
+    if url.len() <= start.1 {
+        return None;
+    }
+    // Trailing punctuation is usually the sentence's, not the URL's.
+    let mut end = url.len();
+    while let Some(c) = url[..end].chars().last() {
+        let unbalanced = |open: char, close: char| c == close && url[..end].matches(open).count() < url[..end].matches(close).count();
+        if ".,;:!?'\"".contains(c) || unbalanced('(', ')') || unbalanced('[', ']') || unbalanced('{', '}') {
+            end -= c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (end > start.1).then_some((start.0, end))
 }
 
 fn arg(params: &Params, i: usize, default: u16) -> u16 {
@@ -813,6 +1325,18 @@ fn dec_graphics(c: char) -> char {
         'x' => '│', 'y' => '≤', 'z' => '≥', '{' => 'π', '|' => '≠', '}' => '£', '~' => '·',
         _ => c,
     }
+}
+
+pub fn base64_encode(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |acc, (i, &b)| acc | (b as u32) << (16 - 8 * i));
+        for i in 0..4 {
+            s.push(if i <= chunk.len() { T[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    s
 }
 
 pub fn base64_decode(s: &[u8]) -> Option<Vec<u8>> {
@@ -957,14 +1481,14 @@ impl Perform for Term {
                 }
             }
             ([], 'L') if (self.top..=self.bottom).contains(&y) => {
-                let (bottom, bg) = (self.bottom, self.cursor.attrs.bg);
-                self.grid_mut().scroll_down(y, bottom, arg(params, 0, 1) as usize, bg);
+                let bottom = self.bottom;
+                self.scroll_down(y, bottom, arg(params, 0, 1) as usize);
                 self.cursor.x = 0;
                 self.cursor.pending_wrap = false;
             }
             ([], 'M') if (self.top..=self.bottom).contains(&y) => {
-                let (bottom, bg) = (self.bottom, self.cursor.attrs.bg);
-                self.grid_mut().scroll_up(y, bottom, arg(params, 0, 1) as usize, bg, false);
+                let bottom = self.bottom;
+                self.scroll_up(y, bottom, arg(params, 0, 1) as usize, false);
                 self.cursor.x = 0;
                 self.cursor.pending_wrap = false;
             }
@@ -1000,17 +1524,17 @@ impl Perform for Term {
                 self.cursor.pending_wrap = false;
             }
             ([], 'S') => {
-                let (top, bottom, bg) = (self.top, self.bottom, self.cursor.attrs.bg);
+                let (top, bottom) = (self.top, self.bottom);
                 let alt = self.alt_active;
-                self.grid_mut().scroll_up(top, bottom, arg(params, 0, 1) as usize, bg, !alt);
+                self.scroll_up(top, bottom, arg(params, 0, 1) as usize, !alt);
             }
             ([], 'T') => {
-                let (top, bottom, bg) = (self.top, self.bottom, self.cursor.attrs.bg);
-                self.grid_mut().scroll_down(top, bottom, arg(params, 0, 1) as usize, bg);
+                let (top, bottom) = (self.top, self.bottom);
+                self.scroll_down(top, bottom, arg(params, 0, 1) as usize);
             }
             ([], 'b') => {
                 if let Some(c) = self.last_char {
-                    for _ in 0..arg(params, 0, 1).min(65535) {
+                    for _ in 0..arg(params, 0, 1) {
                         self.print_char(c);
                     }
                 }
@@ -1046,6 +1570,41 @@ impl Perform for Term {
                 }
                 _ => {}
             },
+            ([b'?'], 'n') if arg(params, 0, 0) == 996 => {
+                let bg = self.palette.bg;
+                let luma = 299 * bg.0 as u32 + 587 * bg.1 as u32 + 114 * bg.2 as u32;
+                self.reply(if luma < 128_000 { "\x1b[?997;1n" } else { "\x1b[?997;2n" });
+            }
+            ([b'?'], 'u') => {
+                let s = format!("\x1b[?{}u", self.kbd_flags());
+                self.reply(&s);
+            }
+            ([b'>'], 'u') => {
+                let stack = &mut self.kbd[self.alt_active as usize];
+                if stack.len() >= KBD_STACK {
+                    stack.remove(0);
+                }
+                stack.push(arg(params, 0, 0) as u8 & 31);
+            }
+            ([b'<'], 'u') => {
+                let stack = &mut self.kbd[self.alt_active as usize];
+                let n = (arg(params, 0, 1) as usize).min(stack.len());
+                stack.truncate(stack.len() - n);
+            }
+            ([b'='], 'u') => {
+                let flags = arg(params, 0, 0) as u8 & 31;
+                let stack = &mut self.kbd[self.alt_active as usize];
+                if stack.is_empty() {
+                    stack.push(0);
+                }
+                let top = stack.last_mut().unwrap();
+                match arg(params, 1, 1) {
+                    1 => *top = flags,
+                    2 => *top |= flags,
+                    3 => *top &= !flags,
+                    _ => {}
+                }
+            }
             ([], 'c') => self.reply("\x1b[?62;22c"),
             ([b'>'], 'c') => self.reply("\x1b[>1;100;0c"),
             ([b'>'], 'q') => self.reply(concat!("\x1bP>|terminal(", env!("CARGO_PKG_VERSION"), ")\x1b\\")),
@@ -1191,6 +1750,36 @@ impl Perform for Term {
             "111" => self.palette.bg = self.base_palette.bg,
             "112" => self.palette.cursor = self.base_palette.cursor,
             "7" => self.cwd = Some(String::from_utf8_lossy(&rest()).into_owned()),
+            "8" => {
+                let id_param = params.get(1).map(|p| String::from_utf8_lossy(p).into_owned()).unwrap_or_default();
+                let uri = if params.len() > 2 { String::from_utf8_lossy(&params[2..].join(&b';')).into_owned() } else { String::new() };
+                self.cursor.attrs.link = if uri.is_empty() { 0 } else { self.link_index(&id_param, uri) };
+            }
+            "72" => {
+                let meta = params.get(1).map(|p| String::from_utf8_lossy(p).into_owned()).unwrap_or_default();
+                let payload = if params.len() > 2 { String::from_utf8_lossy(&params[2..].join(&b';')).into_owned() } else { String::new() };
+                self.events.push(Event::Dnd(meta, payload));
+            }
+            "66" => {
+                let Some(meta) = params.get(1) else { return };
+                let text = String::from_utf8_lossy(&params[2..].join(&b';')).into_owned();
+                self.text_sizing(meta, &text);
+            }
+            // iTerm2's OSC 9 (but not ConEmu's 9;N progress reports)
+            "9" => {
+                let body = String::from_utf8_lossy(&rest()).into_owned();
+                if !body.is_empty() && !params.get(1).is_some_and(|p| p.len() == 1 && p[0].is_ascii_digit()) {
+                    self.events.push(Event::Notify { title: body, body: String::new() });
+                }
+            }
+            "777" => {
+                if params.get(1).is_some_and(|p| *p == b"notify") {
+                    let field = |i: usize| params.get(i).map(|p| String::from_utf8_lossy(p).into_owned()).unwrap_or_default();
+                    let body = params.get(3..).map(|p| String::from_utf8_lossy(&p.join(&b';')).into_owned()).unwrap_or_default();
+                    self.events.push(Event::Notify { title: field(2), body });
+                }
+            }
+            "99" => self.notification_chunk(params),
             "52" => {
                 let Some(data) = params.get(2) else { return };
                 if *data == b"?" {
@@ -1225,6 +1814,27 @@ mod tests {
         assert_eq!(line(&t, 1), " worl");
         assert_eq!(line(&t, 2), "d");
         assert!(t.grid().row(0).wrapped);
+    }
+
+    #[test]
+    fn get_text() {
+        let (mut t, mut p) = term(5, 2);
+        t.feed(&mut p, b"one\r\nhello world\r\nx");
+        // "one" scrolled into history; "hello world" wrapped over two rows.
+        assert_eq!(t.text(true), "one\nhello world\nx\n");
+        assert_eq!(t.text(false), "d\nx\n");
+    }
+
+    #[test]
+    fn notifications() {
+        let (mut t, mut p) = term(5, 2);
+        let notes = |t: &mut Term| {
+            t.events.drain(..).filter_map(|e| if let Event::Notify { title, body } = e { Some((title, body)) } else { None }).collect::<Vec<_>>()
+        };
+        t.feed(&mut p, b"\x1b]99;i=1:d=0;Claude Code\x1b\\\x1b]99;i=1:p=body:e=1;ZG9uZTsgb2s=\x1b\\");
+        assert_eq!(notes(&mut t), [("Claude Code".to_string(), "done; ok".to_string())]);
+        t.feed(&mut p, b"\x1b]9;hi\x07\x1b]9;4;1;50\x07\x1b]777;notify;T;b;c\x07");
+        assert_eq!(notes(&mut t), [("hi".to_string(), String::new()), ("T".to_string(), "b;c".to_string())]);
     }
 
     #[test]
@@ -1323,11 +1933,104 @@ mod tests {
     }
 
     #[test]
+    fn selection_clears_when_its_text_changes() {
+        let (mut t, mut p) = term(10, 3);
+        t.feed(&mut p, b"hello\r\nworld");
+        let sel = Selection { anchor: Point { line: 0, col: 0 }, head: Point { line: 0, col: 4 }, mode: SelectMode::Char };
+        t.selection = Some(sel);
+        t.feed(&mut p, b"\r\nmore\r\n\r\n");
+        assert!(t.selection.is_some());
+        t.selection = Some(Selection { anchor: Point { line: 2, col: 0 }, head: Point { line: 2, col: 3 }, mode: SelectMode::Char });
+        t.feed(&mut p, b"\x1b[Hmo");
+        assert!(t.selection.is_some());
+        t.feed(&mut p, b"\x1b[Hxx");
+        assert!(t.selection.is_none());
+    }
+
+    #[test]
     fn clear_screen_keeps_history() {
         let (mut t, mut p) = term(4, 2);
         t.feed(&mut p, b"ab\x1b[2J");
         assert_eq!(t.grid().history(), 1);
         assert_eq!(line(&t, 0), "");
+    }
+
+    #[test]
+    fn graphics_apc_split_across_reads() {
+        let (mut t, mut p) = term(10, 5);
+        t.cell_px = (10, 20);
+        t.feed(&mut p, b"ab\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AA");
+        t.feed(&mut p, b"AA\x1b");
+        t.feed(&mut p, b"\\cd");
+        assert_eq!(t.replies, b"\x1b_Gi=31;OK\x1b\\");
+        assert_eq!(line(&t, 0), "abcd");
+    }
+
+    #[test]
+    fn graphics_placement_moves_cursor_and_scrolls() {
+        let (mut t, mut p) = term(10, 3);
+        t.cell_px = (10, 20);
+        // 20x40 pixels: 2 columns, 2 rows.
+        let data = vec![b'A'; 20 * 40 * 3 * 4 / 3];
+        let mut cmd = b"\x1b_Ga=T,f=24,s=20,v=40,i=1,q=2;".to_vec();
+        cmd.extend_from_slice(&data);
+        cmd.extend_from_slice(b"\x1b\\");
+        t.feed(&mut p, &cmd);
+        assert_eq!(t.cursor(), (2, 1));
+        assert_eq!(t.graphics.placements[0].line, 0);
+        t.feed(&mut p, b"\r\n\n\n");
+        // Two lines into the history; the placement keeps its stable line.
+        assert_eq!(t.grid().history(), 2);
+        assert_eq!(t.graphics.placements[0].line, 0);
+    }
+
+    #[test]
+    fn keyboard_flag_stacks() {
+        let (mut t, mut p) = term(10, 5);
+        t.feed(&mut p, b"\x1b[>1u\x1b[>5u\x1b[?u");
+        assert_eq!(t.replies, b"\x1b[?5u");
+        t.feed(&mut p, b"\x1b[?1049h");
+        assert_eq!(t.kbd_flags(), 0);
+        t.feed(&mut p, b"\x1b[?1049l\x1b[<u");
+        assert_eq!(t.kbd_flags(), 1);
+        t.feed(&mut p, b"\x1b[=10;2u");
+        assert_eq!(t.kbd_flags(), 11);
+        t.feed(&mut p, b"\x1b[<10u");
+        assert_eq!(t.kbd_flags(), 0);
+    }
+
+    #[test]
+    fn hyperlinks() {
+        let (mut t, mut p) = term(30, 3);
+        t.feed(&mut p, b"\x1b]8;id=x;https://a.b/c;d\x1b\\li\x1b[0mnk\x1b]8;;\x1b\\ see https://ex.com/p(1).");
+        let row = t.grid().row(0);
+        assert_eq!(row.cells[0].attrs.link, 1);
+        assert_eq!(row.cells[3].attrs.link, 1);
+        assert_eq!(row.cells[4].attrs.link, 0);
+        let (uri, span) = t.link_at(Point { line: 0, col: 1 }).unwrap();
+        assert_eq!((uri.as_str(), span), ("https://a.b/c;d", LinkSpan::Id(1)));
+        let (uri, span) = t.link_at(Point { line: 0, col: 12 }).unwrap();
+        assert_eq!(uri, "https://ex.com/p(1)");
+        assert_eq!(span, LinkSpan::Range(Point { line: 0, col: 9 }, Point { line: 0, col: 27 }));
+        assert!(t.link_at(Point { line: 0, col: 6 }).is_none());
+    }
+
+    #[test]
+    fn text_sizing_blocks() {
+        let (mut t, mut p) = term(20, 4);
+        t.feed(&mut p, b"a\x1b]66;s=2;xy\x07b");
+        // Each character is a 2x2 block.
+        assert_eq!(t.cursor(), (6, 0));
+        let m = t.grid().row(1).cells[4].multi.as_deref().copied().unwrap();
+        assert_eq!((m.dx, m.dy, m.cols, m.scale), (1, 1, 2, 2));
+        assert_eq!(line(&t, 0), "axyb");
+        t.feed(&mut p, b"\r\n\x1b]66;s=2:w=3:n=1:d=2:v=2;hello\x1b\\");
+        assert_eq!(t.cursor(), (6, 1));
+        assert_eq!(line(&t, 1), "hello");
+        // Overwriting part of a block clears all of it.
+        t.feed(&mut p, b"\x1b[3;2HZ");
+        assert!(t.grid().row(1).cells[0].multi.is_none());
+        assert_eq!(line(&t, 1), "");
     }
 
     #[test]

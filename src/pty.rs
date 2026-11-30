@@ -3,7 +3,7 @@
 use std::io;
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::os::unix::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use rustix::fs::{Mode, OFlags};
@@ -25,12 +25,14 @@ const DROP_ENV: &[&str] = &[
     "KITTY_PUBLIC_KEY",
     "KITTY_INSTALLATION_DIR",
     "WINDOWID",
+    "TERMINAL_WINDOW_ID",
+    "TERMINAL_LISTEN_ON",
     "XDG_ACTIVATION_TOKEN",
     "DESKTOP_STARTUP_ID",
 ];
 
 impl Pty {
-    pub fn spawn(argv: &[String], cwd: Option<&Path>, size: Winsize) -> io::Result<Pty> {
+    pub fn spawn(argv: &[String], cwd: Option<&Path>, size: Winsize, env: &[(&str, String)]) -> io::Result<Pty> {
         let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)?;
         grantpt(&master)?;
         unlockpt(&master)?;
@@ -53,6 +55,9 @@ impl Pty {
             .env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
         for var in DROP_ENV {
             cmd.env_remove(var);
+        }
+        for (k, v) in env {
+            cmd.env(k, v);
         }
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
@@ -112,6 +117,37 @@ impl Pty {
     pub fn has_pending(&self) -> bool {
         !self.pending.is_empty()
     }
+
+    /// The working directory and command line of the foreground process.
+    pub fn foreground(&self) -> Option<(PathBuf, Vec<String>)> {
+        let pid = rustix::termios::tcgetpgrp(&self.master).ok()?.as_raw_nonzero();
+        let cwd = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let args = cmdline.split(|&b| b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
+        Some((cwd, args))
+    }
+}
+
+/// Starts a program that outlives nothing of ours: its own process group,
+/// no terminal, reaped in the background.
+pub fn spawn_detached(argv: &[String], cwd: Option<&Path>) {
+    let Some(prog) = argv.first() else { return };
+    let mut cmd = Command::new(prog);
+    cmd.args(&argv[1..]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).process_group(0);
+    for var in DROP_ENV {
+        cmd.env_remove(var);
+    }
+    if let Some(dir) = cwd.filter(|d| d.is_dir()) {
+        cmd.current_dir(dir);
+    }
+    match cmd.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(e) => eprintln!("terminal: cannot run {prog}: {e}"),
+    }
 }
 
 impl Drop for Pty {
@@ -120,6 +156,10 @@ impl Drop for Pty {
             rustix::process::Pid::from_child(&self.child),
             rustix::process::Signal::HUP,
         );
-        let _ = self.child.try_wait();
+        // Reap it once it exits; windows close while the terminal keeps running.
+        if let Ok(None) = self.child.try_wait() {
+            let pid = rustix::process::Pid::from_child(&self.child);
+            std::thread::spawn(move || rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty()));
+        }
     }
 }
