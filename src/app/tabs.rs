@@ -364,7 +364,7 @@ impl App {
     fn focus_changed(&mut self) {
         self.hover = None;
         self.selecting = false;
-        self.held_button = None;
+        self.held_buttons = 0;
         self.update_title();
         self.reset_blink();
         self.layout_panes();
@@ -829,7 +829,7 @@ impl App {
     /// The pointer moved over (x, y) device pixels: with
     /// focus-follows-mouse, focus the window there.
     pub(super) fn follow_mouse(&mut self, x: f32, y: f32) {
-        if self.config.mouse.focus_follows_mouse && self.held_button.is_none() && !self.selecting
+        if self.config.mouse.focus_follows_mouse && self.held_button().is_none() && !self.selecting
             && let Some(id) = self.pane_at(x, y) {
                 self.set_active_pane(id);
             }

@@ -170,7 +170,8 @@ pub struct App {
     title_locked: bool,
     pointer_pos: (f64, f64),
     pointer_cell: (usize, usize),
-    held_button: Option<u8>,
+    /// Buttons pressed while reporting, one bit per button code.
+    held_buttons: u8,
     selecting: bool,
     press_point: Option<Point>,
     last_click: Option<(Instant, Point, u8)>,
@@ -841,6 +842,11 @@ impl App {
         Point { line: self.pane().term.display_line(cell.1), col: cell.0 }
     }
 
+    /// The lowest button held for the program, which drag motion reports.
+    fn held_button(&self) -> Option<u8> {
+        (self.held_buttons != 0).then(|| self.held_buttons.trailing_zeros() as u8)
+    }
+
     fn reporting(&self) -> bool {
         self.pane().term.modes.mouse != MouseMode::None && !(self.modifiers.shift && self.config.mouse.shift_overrides_grab)
     }
@@ -882,7 +888,7 @@ impl App {
             return;
         }
         if button == BTN_LEFT {
-            if pressed && self.held_button.is_none() && !self.selecting {
+            if pressed && self.held_button().is_none() && !self.selecting {
                 if let Some(d) = self.divider_at(dx, dy) {
                     self.dragging = Some(d);
                     return;
@@ -891,7 +897,7 @@ impl App {
                 return;
             }
         }
-        if pressed && self.held_button.is_none() && !self.selecting
+        if pressed && self.held_button().is_none() && !self.selecting
             && let Some(id) = self.pane_at(dx, dy).filter(|&id| id != self.tab().active) {
                 self.set_active_pane(id);
                 self.pointer_cell = self.cell_at(self.pointer_pos.0, self.pointer_pos.1);
@@ -906,16 +912,18 @@ impl App {
             BTN_RIGHT => 2,
             _ => return,
         };
-        if self.reporting() {
-            if pressed {
-                self.held_button = Some(code);
-                self.report(code, false, false);
-            } else {
-                self.held_button = None;
-                if self.pane().term.modes.mouse != MouseMode::X10 {
-                    self.report(code, false, true);
-                }
+        // A release goes to whoever took the press, whatever shift or the
+        // program's mouse mode says now.
+        if !pressed && self.held_buttons & 1 << code != 0 {
+            self.held_buttons &= !(1 << code);
+            if !matches!(self.pane().term.modes.mouse, MouseMode::None | MouseMode::X10) {
+                self.report(code, false, true);
             }
+            return;
+        }
+        if pressed && !self.selecting && self.reporting() {
+            self.held_buttons |= 1 << code;
+            self.report(code, false, false);
             return;
         }
         if button != BTN_LEFT {
@@ -963,10 +971,12 @@ impl App {
         self.bar_press = false;
         self.dragging = None;
         self.end_selection();
-        if let Some(code) = self.held_button.take()
-            && self.reporting() && self.pane().term.modes.mouse != MouseMode::X10 {
+        let held = std::mem::take(&mut self.held_buttons);
+        if !matches!(self.pane().term.modes.mouse, MouseMode::None | MouseMode::X10) {
+            for code in (0..3).filter(|c| held & 1 << c != 0) {
                 self.report(code, false, true);
             }
+        }
     }
 
     fn pointer_motion(&mut self, x: f64, y: f64) {
@@ -977,7 +987,7 @@ impl App {
             self.drag_divider(&handle, pos);
             return;
         }
-        if self.held_button.is_none() && !self.selecting
+        if self.held_button().is_none() && !self.selecting
             && let Some(d) = self.divider_at(dx, dy) {
                 if self.hover.take().is_some() {
                     self.dirty = true;
@@ -985,7 +995,7 @@ impl App {
                 self.set_pointer_icon(if d.vertical { CursorIcon::EwResize } else { CursorIcon::NsResize });
                 return;
             }
-        if self.held_button.is_none() && !self.selecting && self.on_tab_bar(dx, dy) {
+        if self.held_button().is_none() && !self.selecting && self.on_tab_bar(dx, dy) {
             if self.hover.take().is_some() {
                 self.dirty = true;
             }
@@ -999,9 +1009,9 @@ impl App {
         if moved || self.hover.is_none() {
             self.update_hover();
         }
-        if self.reporting() {
+        if !self.selecting && (self.reporting() || self.held_button().is_some()) {
             if moved {
-                match (self.pane().term.modes.mouse, self.held_button) {
+                match (self.pane().term.modes.mouse, self.held_button()) {
                     (MouseMode::Button | MouseMode::Any, Some(b)) => self.report(b, true, false),
                     (MouseMode::Any, None) => self.report(3, true, false),
                     _ => {}
@@ -1241,7 +1251,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         title_locked: opts.title.is_some(),
         pointer_pos: (0.0, 0.0),
         pointer_cell: (0, 0),
-        held_button: None,
+        held_buttons: 0,
         selecting: false,
         press_point: None,
         last_click: None,
