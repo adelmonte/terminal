@@ -41,7 +41,8 @@ Working now:
   rerunning its ssh command)
 - Open actions: clicked links and files open by URL scheme and MIME type,
   in the background, an overlay or a new window
-- The kitty drag and drop protocol (OSC 72), in every window
+- The kitty drag and drop protocol (OSC 72), in every window; other windows
+  paste dropped text and files (as quoted paths), and selected text drags out
 - Remote control for scripts: `terminal @ get-text [--extent=screen|all|selection]`
   and `terminal @ set-tab-title`, like `kitty @`
 - A cursor trail and fading blinks, as kitty's cursor_trail and blink easing

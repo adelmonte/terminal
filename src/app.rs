@@ -937,6 +937,12 @@ impl App {
                 _ => 1,
             };
             self.last_click = Some((now, p, count));
+            if count == 1 && self.pane().term.is_selected(p) {
+                let (id, (x, y)) = (self.tab().active, self.pointer_pos);
+                if self.text_drag_press(id, x, y, self.serial) {
+                    return;
+                }
+            }
             self.selecting = true;
             self.press_point = Some(p);
             self.pane_mut().term.selection = match count {

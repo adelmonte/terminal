@@ -1,6 +1,7 @@
 //! Kitty's drag and drop protocol (OSC 72) on top of Wayland drag and drop:
 //! drops onto a window are offered to its program, and programs can start
-//! drags of their own.
+//! drags of their own. Windows whose programs don't take drops paste dropped
+//! text and files, and selected text can be dragged out.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -15,7 +16,7 @@ use smithay_client_toolkit::{
     shm::slot::{Buffer, SlotPool},
 };
 
-use super::App;
+use super::{App, TEXT_MIMES};
 use crate::term::{base64_decode, base64_encode};
 
 /// Largest payload in one message, after base64 encoding.
@@ -34,6 +35,17 @@ pub struct Dnd {
     incoming: Option<Incoming>,
     gesture: Option<Gesture>,
     outgoing: Option<Outgoing>,
+    text_drag: Option<TextDrag>,
+}
+
+/// A press on selected text that may become, or has become, a drag of it.
+struct TextDrag {
+    pane: u32,
+    start: (f64, f64),
+    serial: u32,
+    text: String,
+    source: Option<DragSource>,
+    icon: Option<(WlSurface, SlotPool, Buffer)>,
 }
 
 /// A drag from elsewhere over the window.
@@ -45,6 +57,9 @@ struct Incoming {
     cell: (usize, usize),
     dropped: bool,
     op: u32,
+    /// The window under the drag that pastes it, and the MIME type taken,
+    /// when its program doesn't take drops itself.
+    paste: Option<(u32, String)>,
 }
 
 /// A left button press that may become a drag.
@@ -126,6 +141,51 @@ fn from_action(a: DndAction) -> u32 {
     (a.contains(DndAction::Copy) as u32) | (a.contains(DndAction::Move) as u32) << 1
 }
 
+/// The MIME type to paste from a drop: file lists first, then text.
+fn paste_mime(mimes: &[String]) -> Option<String> {
+    std::iter::once("text/uri-list").chain(TEXT_MIMES).find(|m| mimes.iter().any(|x| x == m)).map(String::from)
+}
+
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+:,@%=~".contains(c)) {
+        return s.to_string();
+    }
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn percent_decode(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && let Some(v) = s.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
+/// A `text/uri-list` as shell words: local files as paths, the rest as URIs.
+fn uri_list_words(list: &str) -> String {
+    list.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|uri| match uri.strip_prefix("file://") {
+            Some(rest) => {
+                let path = &rest[rest.find('/').unwrap_or(rest.len())..];
+                shell_quote(&String::from_utf8_lossy(&percent_decode(path)))
+            }
+            None => shell_quote(uri),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn write_detached(mut fd: WritePipe, data: Vec<u8>) {
     std::thread::spawn(move || {
         let _ = fd.write_all(&data);
@@ -180,6 +240,14 @@ impl App {
         }
         if self.dnd.outgoing.as_ref().is_some_and(|o| o.pane == pane) {
             self.dnd.outgoing = None;
+        }
+        if let Some(inc) = &mut self.dnd.incoming
+            && inc.paste.as_ref().is_some_and(|p| p.0 == pane) {
+                inc.paste = None;
+                inc.offer.accept_mime_type(inc.offer.serial, None);
+            }
+        if self.dnd.text_drag.as_ref().is_some_and(|d| d.pane == pane && d.source.is_none()) {
+            self.dnd.text_drag = None;
         }
     }
 
@@ -242,7 +310,7 @@ impl App {
         let Some(offer) = self.data_device.as_ref().and_then(|d| d.data().drag_offer()) else { return };
         offer.accept_mime_type(offer.serial, None);
         let mimes = offer.with_mime_types(|m| m.to_vec());
-        self.dnd.incoming = Some(Incoming { offer, mimes, pane: None, cell: (usize::MAX, usize::MAX), dropped: false, op: 0 });
+        self.dnd.incoming = Some(Incoming { offer, mimes, pane: None, cell: (usize::MAX, usize::MAX), dropped: false, op: 0, paste: None });
         self.dnd_motion(x, y);
     }
 
@@ -259,12 +327,27 @@ impl App {
     /// The drag moved: tells the window under it (if its program takes
     /// drops), and the one it left.
     pub(super) fn dnd_motion(&mut self, x: f64, y: f64) {
-        let target = self
-            .pane_at((x * self.scale) as f32, (y * self.scale) as f32)
-            .filter(|p| self.dnd.accepting.contains_key(p));
+        let under = self.pane_at((x * self.scale) as f32, (y * self.scale) as f32);
+        let target = under.filter(|p| self.dnd.accepting.contains_key(p));
+        let own = self.dnd.text_drag.as_ref().filter(|d| d.source.is_some()).map(|d| d.pane);
         let Some(inc) = &mut self.dnd.incoming else { return };
         if inc.dropped {
             return;
+        }
+        let paste = if target.is_some() || !inc.offer.source_actions.contains(DndAction::Copy) {
+            None
+        } else {
+            under.filter(|&p| own != Some(p)).zip(paste_mime(&inc.mimes))
+        };
+        if paste != inc.paste {
+            match &paste {
+                Some((_, mime)) => {
+                    inc.offer.set_actions(DndAction::Copy, DndAction::Copy);
+                    inc.offer.accept_mime_type(inc.offer.serial, Some(mime.clone()));
+                }
+                None => inc.offer.accept_mime_type(inc.offer.serial, None),
+            }
+            inc.paste = paste;
         }
         let first = target != inc.pane;
         if first {
@@ -307,7 +390,10 @@ impl App {
         let (x, y) = (inc.offer.x, inc.offer.y);
         let Some(pane) = inc.pane else {
             if let Some(inc) = self.dnd.incoming.take() {
-                inc.offer.destroy();
+                match inc.paste.clone() {
+                    Some((pane, mime)) => self.drop_paste(inc, pane, mime),
+                    None => inc.offer.destroy(),
+                }
             }
             return;
         };
@@ -317,6 +403,48 @@ impl App {
         let mimes = inc.mimes.join(" ");
         let id = self.accept_id(pane);
         self.dnd_send(pane, id.as_deref(), &format!("t=M:{pos}"), &mimes);
+    }
+
+    /// Reads a drop onto a window whose program doesn't take drops, and
+    /// pastes it there.
+    fn drop_paste(&mut self, inc: Incoming, pane: u32, mime: String) {
+        let Ok(pipe) = inc.offer.receive(mime.clone()) else {
+            inc.offer.destroy();
+            return;
+        };
+        let offer = inc.offer;
+        let mut data = Vec::new();
+        let _ = self.lh.insert_source(pipe, move |_, file, app: &mut App| {
+            // SAFETY: the file is only read, never closed here.
+            let file = unsafe { file.get_mut() };
+            let mut reader = BufReader::new(file);
+            match reader.fill_buf() {
+                Ok([]) => {
+                    offer.finish();
+                    offer.destroy();
+                    let text = String::from_utf8_lossy(&data);
+                    let text = if mime == "text/uri-list" { uri_list_words(&text) } else { text.into_owned() };
+                    app.set_active_pane(pane);
+                    if !text.is_empty() && app.tab().active == pane {
+                        app.paste(&text);
+                    }
+                    PostAction::Remove
+                }
+                Ok(buf) => {
+                    let n = buf.len();
+                    data.extend_from_slice(buf);
+                    reader.consume(n);
+                    PostAction::Continue
+                }
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock) => {
+                    PostAction::Continue
+                }
+                Err(_) => {
+                    offer.destroy();
+                    PostAction::Remove
+                }
+            }
+        });
     }
 
     fn dnd_accept(&mut self, pane: u32, op: u32, mimes: &str) {
@@ -406,9 +534,55 @@ impl App {
         if let Some(g) = &mut self.dnd.gesture {
             g.held = false;
         }
+        // A click on the selection that never became a drag clears it, as
+        // any other click does.
+        if let Some(d) = self.dnd.text_drag.take_if(|d| d.source.is_none())
+            && let Some(p) = self.pane_by_id_mut(d.pane) {
+                p.term.selection = None;
+                p.term.dirty = true;
+            }
+    }
+
+    /// A left press on window `pane`'s selection, which dragging carries
+    /// out as text.
+    pub(super) fn text_drag_press(&mut self, pane: u32, x: f64, y: f64, serial: u32) -> bool {
+        if self.dnd.gesture.as_ref().is_some_and(|g| g.held) || self.dnd.text_drag.as_ref().is_some_and(|d| d.source.is_some()) {
+            return false;
+        }
+        let Some(text) = self.pane_by_id_mut(pane).and_then(|p| p.term.selection_text()).filter(|t| !t.is_empty()) else {
+            return false;
+        };
+        self.dnd.text_drag = Some(TextDrag { pane, start: (x, y), serial, text, source: None, icon: None });
+        true
+    }
+
+    fn text_drag_start(&mut self) {
+        let Some(d) = &self.dnd.text_drag else { return };
+        let label: String = d.text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim().chars().take(48).collect();
+        let serial = d.serial;
+        let icon = self.text_icon(&label, 1.0, 900);
+        let icon = self.icon_surface(&icon, None);
+        let (Some(manager), Some(device)) = (&self.data_manager, &self.data_device) else {
+            self.dnd.text_drag = None;
+            return;
+        };
+        let source = manager.create_drag_and_drop_source(&self.qh, TEXT_MIMES.to_vec(), DndAction::Copy);
+        source.start_drag(device, self.window.wl_surface(), icon.as_ref().map(|i| &i.0), serial);
+        if let Some(d) = &mut self.dnd.text_drag {
+            d.source = Some(source);
+            d.icon = icon;
+        }
+    }
+
+    fn is_text_drag(&self, source: &WlDataSource) -> bool {
+        self.dnd.text_drag.as_ref().and_then(|d| d.source.as_ref()).is_some_and(|s| s.inner() == source)
     }
 
     pub(super) fn dnd_pointer_motion(&mut self, x: f64, y: f64) {
+        if let Some(d) = &self.dnd.text_drag
+            && d.source.is_none() && (x - d.start.0).hypot(y - d.start.1) >= DRAG_DISTANCE {
+                self.text_drag_start();
+            }
         let Some(g) = &mut self.dnd.gesture else { return };
         if !g.held || g.sent || (x - g.start.0).hypot(y - g.start.1) < DRAG_DISTANCE {
             return;
@@ -590,16 +764,19 @@ impl App {
     fn make_icon_surface(&mut self, idx: usize) -> Option<(WlSurface, SlotPool, Buffer)> {
         let out = self.dnd.outgoing.as_ref()?;
         let icon = out.icons.get(idx)?;
+        let surface = out.icon_surface.as_ref().map(|s| s.0.clone());
+        let icon = Icon { width: icon.width, height: icon.height, rgba: icon.rgba.clone() };
+        self.icon_surface(&icon, surface)
+    }
+
+    fn icon_surface(&mut self, icon: &Icon, surface: Option<WlSurface>) -> Option<(WlSurface, SlotPool, Buffer)> {
         let (w, h) = (icon.width as i32, icon.height as i32);
         let mut pool = SlotPool::new((w * h * 4) as usize, &self.shm).ok()?;
         let (buffer, canvas) = pool.create_buffer(w, h, w * 4, wl_shm::Format::Argb8888).ok()?;
         for (dst, src) in canvas.chunks_exact_mut(4).zip(icon.rgba.chunks_exact(4)) {
             dst.copy_from_slice(&[src[2], src[1], src[0], src[3]]);
         }
-        let surface = match out.icon_surface.as_ref() {
-            Some((s, _, _)) => s.clone(),
-            None => self.compositor.create_surface(&self.qh),
-        };
+        let surface = surface.unwrap_or_else(|| self.compositor.create_surface(&self.qh));
         buffer.attach_to(&surface).ok()?;
         surface.damage_buffer(0, 0, w, h);
         surface.commit();
@@ -646,6 +823,12 @@ impl App {
     /// A drop target wants data from our drag. Returns false if the source
     /// is not a drag.
     pub(super) fn drag_send(&mut self, source: &WlDataSource, mime: &str, fd: WritePipe) -> bool {
+        if self.is_text_drag(source) {
+            if let Some(d) = &self.dnd.text_drag {
+                write_detached(fd, d.text.clone().into_bytes());
+            }
+            return true;
+        }
         if !self.is_drag_source(source) {
             return false;
         }
@@ -687,6 +870,10 @@ impl App {
 
     /// The drag ended; `cancelled` if nothing took it.
     pub(super) fn drag_ended(&mut self, source: &WlDataSource, cancelled: bool) -> bool {
+        if self.is_text_drag(source) {
+            self.dnd.text_drag = None;
+            return true;
+        }
         if !self.is_drag_source(source) {
             return false;
         }
@@ -709,5 +896,14 @@ mod tests {
         assert_eq!(k.len(), 3);
         assert_eq!(from_action(to_action(3)), 3);
         assert_eq!(from_action(to_action(2)), 2);
+    }
+
+    #[test]
+    fn dropped_files() {
+        let list = "# comment\r\nfile:///home/me/a%20b.txt\r\nfile://host/tmp/it's\r\nhttps://example.com/x?y=1\r\n";
+        assert_eq!(uri_list_words(list), "'/home/me/a b.txt' '/tmp/it'\\''s' 'https://example.com/x?y=1'");
+        assert_eq!(uri_list_words("file:///usr/bin/ls\n"), "/usr/bin/ls");
+        assert_eq!(paste_mime(&["text/plain".into(), "text/uri-list".into()]).as_deref(), Some("text/uri-list"));
+        assert_eq!(paste_mime(&["image/png".into()]), None);
     }
 }
