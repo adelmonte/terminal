@@ -149,6 +149,40 @@ pub struct Style {
     pub scrollbar: Option<(f32, f32, f32)>,
 }
 
+/// Where a window's scrollbar handle runs, in device pixels.
+pub struct Scrollbar {
+    pub top: f32,
+    pub track: f32,
+    pub handle: f32,
+    pub history: usize,
+}
+
+impl Scrollbar {
+    /// The scrollbar of a terminal drawn in `area`, if it has history.
+    pub fn of(term: &Term, area: Rect, pad: f32, ch: f32, min_lines: f32) -> Option<Scrollbar> {
+        let history = term.grid().history();
+        if history == 0 {
+            return None;
+        }
+        let track = area.h - 2.0 * pad;
+        let total = (history + term.rows) as f32;
+        let handle = (track * term.rows as f32 / total).max(min_lines * ch).min(track);
+        Some(Scrollbar { top: area.y + pad, track, handle, history })
+    }
+
+    pub fn handle_top(&self, scroll: usize) -> f32 {
+        let at = (self.history - scroll.min(self.history)) as f32 / self.history as f32;
+        self.top + (self.track - self.handle) * at
+    }
+
+    /// The scroll that puts the handle's top at `y`.
+    pub fn scroll_at(&self, y: f32) -> usize {
+        let room = self.track - self.handle;
+        let at = if room > 0.0 { ((y - self.top) / room).clamp(0.0, 1.0) } else { 1.0 };
+        self.history - (at * self.history as f32).round() as usize
+    }
+}
+
 /// Window decoration: borders and the tab bar.
 pub enum Shape {
     Rect(Rect, Rgb),
@@ -750,18 +784,12 @@ impl Renderer {
             });
         }
 
-        if let Some((width, min_lines, opacity)) = style.scrollbar {
-            let history = term.grid().history();
-            if history > 0 {
-                let track = area.h - 2.0 * pad;
-                let total = (history + term.rows) as f32;
-                let handle = (track * term.rows as f32 / total).max(min_lines * ch).min(track);
-                let at = (history - term.scroll.min(history)) as f32 / history as f32;
+        if let Some((width, min_lines, opacity)) = style.scrollbar
+            && let Some(bar) = Scrollbar::of(term, area, pad, ch, min_lines) {
                 let w = (width * style.scale).round().max(1.0);
                 let a = (opacity.clamp(0.0, 1.0) * 255.0) as u8;
-                self.rect(true, area.x + area.w - w, oy + (track - handle) * at, w, handle, rgba(term.palette.fg, a));
+                self.rect(true, area.x + area.w - w, bar.handle_top(term.scroll), w, bar.handle, rgba(term.palette.fg, a));
             }
-        }
     }
 
     /// Draws this cell's part of a unicode placeholder image. Returns what

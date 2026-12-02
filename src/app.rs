@@ -68,7 +68,7 @@ use crate::font::Fonts;
 use crate::keys::{self, Action, Bindings, KeyInput, KeyKind, Resize};
 use crate::remote;
 use crate::pty::spawn_detached;
-use crate::render::{Renderer, Style};
+use crate::render::{Renderer, Scrollbar, Style};
 use crate::term::{self, LinkSpan, MouseMode, Point, SelectMode, Selection};
 
 pub struct Options {
@@ -186,6 +186,9 @@ pub struct App {
     bar_press: bool,
     /// The divider being dragged.
     dragging: Option<crate::layout::Divider>,
+    /// The window whose scrollbar is being dragged, and where on the
+    /// handle it was grabbed.
+    scrollbar_drag: Option<(u32, f32)>,
     /// The tab title prompt or resizing mode, taking the keyboard.
     modal: Option<Modal>,
     /// Overlays to open, from threads.
@@ -339,12 +342,7 @@ impl App {
                 url_color: colors.url.map(|h| h.0),
                 scrollbar: {
                     let sb = &self.config.scrollbar;
-                    let shown = match sb.mode {
-                        ScrollbarMode::Never => false,
-                        ScrollbarMode::Always => true,
-                        ScrollbarMode::Scrolled => pane.term.scroll > 0,
-                    };
-                    shown.then_some((sb.width, sb.min_handle_height, sb.opacity))
+                    scrollbar_shown(sb.mode, &pane.term).then_some((sb.width, sb.min_handle_height, sb.opacity))
                 },
             };
             self.renderer.draw_term(&pane.term, &mut self.fonts, &style, pane.inner, pad);
@@ -889,11 +887,18 @@ impl App {
         }
         if button == BTN_LEFT {
             if pressed && self.held_button().is_none() && !self.selecting {
+                if let Some((id, bar)) = self.scrollbar_at(dx, dy) {
+                    let top = bar.handle_top(self.pane_by_id(id).map_or(0, |p| p.term.scroll));
+                    let grab = if (top..top + bar.handle).contains(&dy) { dy - top } else { bar.handle / 2.0 };
+                    self.scrollbar_drag = Some((id, grab));
+                    self.drag_scrollbar(dy);
+                    return;
+                }
                 if let Some(d) = self.divider_at(dx, dy) {
                     self.dragging = Some(d);
                     return;
                 }
-            } else if !pressed && self.dragging.take().is_some() {
+            } else if !pressed && (self.dragging.take().is_some() || self.scrollbar_drag.take().is_some()) {
                 return;
             }
         }
@@ -976,6 +981,7 @@ impl App {
         self.dnd_release();
         self.bar_press = false;
         self.dragging = None;
+        self.scrollbar_drag = None;
         self.end_selection();
         let held = std::mem::take(&mut self.held_buttons);
         if !matches!(self.pane().term.modes.mouse, MouseMode::None | MouseMode::X10) {
@@ -991,6 +997,17 @@ impl App {
         if let Some(d) = &self.dragging {
             let (handle, pos) = (d.handle.clone(), if d.vertical { dx } else { dy });
             self.drag_divider(&handle, pos);
+            return;
+        }
+        if self.scrollbar_drag.is_some() {
+            self.drag_scrollbar(dy);
+            return;
+        }
+        if self.held_button().is_none() && !self.selecting && self.scrollbar_at(dx, dy).is_some() {
+            if self.hover.take().is_some() {
+                self.dirty = true;
+            }
+            self.set_pointer_icon(CursorIcon::Default);
             return;
         }
         if self.held_button().is_none() && !self.selecting
@@ -1037,6 +1054,31 @@ impl App {
         }
     }
 
+    /// The shown scrollbar under (x, y) device pixels, and its window.
+    fn scrollbar_at(&self, x: f32, y: f32) -> Option<(u32, Scrollbar)> {
+        let sb = &self.config.scrollbar;
+        let reach = (sb.width.max(8.0) * self.scale as f32).round();
+        let (id, _) = self.visible().into_iter().find(|(_, r)| r.contains(x, y))?;
+        let pane = self.pane_by_id(id)?;
+        let r = pane.inner;
+        if !scrollbar_shown(sb.mode, &pane.term) || x < r.x + r.w - reach || x >= r.x + r.w || y < r.y || y >= r.y + r.h {
+            return None;
+        }
+        let bar = Scrollbar::of(&pane.term, r, self.pad_px(), self.fonts.metrics.cell_h as f32, sb.min_handle_height)?;
+        Some((id, bar))
+    }
+
+    /// Moves the dragged scrollbar's handle to the pointer at `y` device
+    /// pixels.
+    fn drag_scrollbar(&mut self, y: f32) {
+        let Some((id, grab)) = self.scrollbar_drag else { return };
+        let (pad, ch, min) = (self.pad_px(), self.fonts.metrics.cell_h as f32, self.config.scrollbar.min_handle_height);
+        let Some(pane) = self.pane_by_id_mut(id) else { return };
+        let Some(bar) = Scrollbar::of(&pane.term, pane.inner, pad, ch, min) else { return };
+        let to = bar.scroll_at(y - grab);
+        pane.term.scroll_view(to as isize - pane.term.scroll as isize);
+    }
+
     fn scroll(&mut self, lines: isize) {
         if lines == 0 {
             return;
@@ -1057,6 +1099,14 @@ impl App {
         } else {
             self.pane_mut().term.scroll_view(lines);
         }
+    }
+}
+
+fn scrollbar_shown(mode: ScrollbarMode, term: &term::Term) -> bool {
+    match mode {
+        ScrollbarMode::Never => false,
+        ScrollbarMode::Always => true,
+        ScrollbarMode::Scrolled => term.scroll > 0,
     }
 }
 
@@ -1270,6 +1320,7 @@ pub fn run(opts: Options) -> Result<(), String> {
         pointer_icon: CursorIcon::Text,
         bar_press: false,
         dragging: None,
+        scrollbar_drag: None,
         modal: None,
         deferred,
         socket,
