@@ -1,8 +1,7 @@
 # Maintainer: adelmonte
-# Builds from this checkout (uncommitted changes included): cd packaging && makepkg
 pkgname=terminal
 pkgver=0.1.0
-pkgrel=2
+pkgrel=1
 pkgdesc='GPU-accelerated Wayland terminal emulator speaking the kitty protocols'
 arch=('x86_64')
 url='https://github.com/adelmonte/terminal'
@@ -13,35 +12,34 @@ provides=('kitty-terminfo')
 conflicts=('kitty-terminfo')
 replaces=('kitty-terminfo')
 optdepends=('file: open-actions by file type')
-source=()
+# The repository has no remote, so the source is a local tarball made with
+#   git archive --prefix=terminal-$pkgver/ -o packaging/terminal-$pkgver.tar.gz v$pkgver
+source=("$pkgname-$pkgver.tar.gz")
+sha256sums=('SKIP')
 options=('!lto')
 
 prepare() {
-  rm -rf "$srcdir/$pkgname"
-  mkdir -p "$srcdir/$pkgname"
-  tar -C "$startdir/.." --exclude=./target --exclude=./.git --exclude=./packaging/src --exclude=./packaging/pkg \
-    --exclude='./packaging/*.pkg.tar.*' -cf - . | tar -C "$srcdir/$pkgname" -xf -
-  cd "$srcdir/$pkgname"
+  cd "$pkgname-$pkgver"
   export RUSTUP_TOOLCHAIN=stable
   cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }
 
 build() {
-  cd "$srcdir/$pkgname"
+  cd "$pkgname-$pkgver"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   cargo build --frozen --release
 }
 
 check() {
-  cd "$srcdir/$pkgname"
+  cd "$pkgname-$pkgver"
   export RUSTUP_TOOLCHAIN=stable
   cargo test --frozen --release
 }
 
 package() {
-  cd "$srcdir/$pkgname"
-  install -Dm755 target/release/terminal "$pkgdir/usr/bin/terminal"
+  cd "$pkgname-$pkgver"
+  install -Dm755 target/${CARGO_BUILD_TARGET:-.}/release/terminal "$pkgdir/usr/bin/terminal"
   install -Dm644 packaging/terminal.desktop "$pkgdir/usr/share/applications/terminal.desktop"
   install -Dm644 packaging/icons/terminal.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/adelmonte-terminal.svg"
   for size in 16 24 32 48 64 128 256; do
@@ -51,4 +49,5 @@ package() {
   tic -x -o "$pkgdir/usr/share/terminfo" packaging/xterm-kitty.terminfo
   install -Dm644 config.example.toml "$pkgdir/usr/share/doc/$pkgname/config.example.toml"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

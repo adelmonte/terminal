@@ -2,3 +2,4 @@
 /packaging/src
 /packaging/pkg
 /packaging/*.tar.*
+/packaging/*.pkg.tar.*
