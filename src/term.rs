@@ -569,17 +569,18 @@ impl Term {
                 }
                 self.erase_cells(y, 0, x + 1);
             }
-            2 => {
-                // Like kitty, keep what was on screen by scrolling it into
-                // the history when the screen is cleared.
-                if !self.alt_active {
+            2 | 22 => {
+                // Like kitty, 22 scrolls what was on screen into the history
+                // first; 2 just erases it.
+                if mode == 22 && !self.alt_active {
                     let used = (0..self.rows).rev().find(|&r| !self.main.row(r).cells.iter().all(Cell::is_blank));
                     if let Some(last) = used {
                         let rows = self.rows;
                         self.scroll_up(0, rows - 1, last + 1, true);
                     }
                 } else {
-                    self.graphics.clear(true, 0);
+                    let (alt, top) = (self.alt_active, self.screen_top());
+                    self.graphics.clear(alt, top);
                 }
                 for yy in 0..self.rows {
                     self.clear_row(yy);
@@ -1948,9 +1949,12 @@ mod tests {
     }
 
     #[test]
-    fn clear_screen_keeps_history() {
+    fn clear_screen_keeps_history_only_for_22() {
         let (mut t, mut p) = term(4, 2);
         t.feed(&mut p, b"ab\x1b[2J");
+        assert_eq!(t.grid().history(), 0);
+        assert_eq!(line(&t, 0), "");
+        t.feed(&mut p, b"\x1b[Hab\x1b[22J");
         assert_eq!(t.grid().history(), 1);
         assert_eq!(line(&t, 0), "");
     }
