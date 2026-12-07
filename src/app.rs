@@ -738,7 +738,13 @@ impl App {
             self.hover = hover;
             self.pane_mut().term.dirty = true;
         }
-        let icon = if self.hover.is_some() { CursorIcon::Pointer } else { CursorIcon::Text };
+        let icon = if self.hover.is_some() {
+            CursorIcon::Pointer
+        } else if self.reporting() {
+            CursorIcon::Default
+        } else {
+            CursorIcon::Text
+        };
         self.set_pointer_icon(icon);
     }
 
