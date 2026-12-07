@@ -15,7 +15,7 @@ optdepends=('file: open-actions by file type')
 # The repository has no remote, so the source is a local tarball made with
 #   git archive --prefix=terminal-$pkgver/ -o packaging/terminal-$pkgver.tar.gz v$pkgver
 source=("$pkgname-$pkgver.tar.gz")
-sha256sums=('495162096258a3eb70c92ab0e6c31849e666152253238be662a6e95e324cd924')
+sha256sums=('ad483e17db5c3f376352c87714350119fd578f8cff52274ebf40fb495bebbeee')
 options=('!lto')
 
 prepare() {
