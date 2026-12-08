@@ -14,7 +14,7 @@
     <path d="M8 12H62L54 32H8Z" fill="#9ECBF2"/>
     <path d="M62 12H94L86 32H54Z" fill="#485B6A"/>
   </g>
-  <path d="M28 56L46 70L28 84" fill="none" stroke="#9ECBF2" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M28 56L46 70L28 84" fill="none" stroke="#FFFFFF" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
   <rect x="54" y="80" width="24" height="8" rx="2" fill="#D8E1F2"/>
   <path d="M94 44V104" stroke="#485B6A" stroke-width="3" stroke-linecap="round"/>
 </svg>
