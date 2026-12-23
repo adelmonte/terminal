@@ -85,6 +85,8 @@ pub struct Options {
 const TEXT_MIMES: [&str; 4] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain", "TEXT"];
 /// Longest a program may hold back drawing with synchronized output.
 const SYNC_TIMEOUT: Duration = Duration::from_millis(150);
+/// Time between the steps of a cursor fading in and out.
+const FADE_STEP: Duration = Duration::from_millis(33);
 
 pub enum Modal {
     /// Asking for a tab title; what has been typed.
@@ -180,6 +182,8 @@ pub struct App {
     last_input: Instant,
     blink_timer: Option<RegistrationToken>,
     sync_timer: bool,
+    last_draw: Instant,
+    fade_timer: bool,
     hover: Option<(String, LinkSpan)>,
     pointer_icon: CursorIcon,
     /// The left button went down on the tab bar.
@@ -299,9 +303,26 @@ impl App {
         Some(t.corners)
     }
 
-    /// Something is animating and needs another frame.
-    fn animating(&self) -> bool {
-        self.pane().trail.as_ref().is_some_and(|t| t.active) || (self.config.cursor.blink_ease && self.blinking())
+    /// The cursor is animating and needs another frame now.
+    fn animating(&mut self) -> bool {
+        if self.pane().trail.as_ref().is_some_and(|t| t.active) {
+            return true;
+        }
+        if self.frame_pending || !self.config.cursor.blink_ease || !self.blinking() {
+            return false;
+        }
+        let due = self.last_draw + FADE_STEP;
+        if Instant::now() >= due {
+            return true;
+        }
+        if !self.fade_timer {
+            self.fade_timer = true;
+            let _ = self.lh.insert_source(Timer::from_deadline(due), |_, _, app: &mut App| {
+                app.fade_timer = false;
+                TimeoutAction::Drop
+            });
+        }
+        false
     }
 
     fn draw(&mut self) {
@@ -317,6 +338,7 @@ impl App {
         };
         let blink_hidden = !ease && !self.blink_on && self.blinking();
         let visible = self.visible();
+        self.renderer.retain_built(|id| visible.iter().any(|v| v.0 == id));
         let decorations = self.decorations();
         let pad = self.pad_px();
         self.renderer.sync_images(self.tabs.iter_mut().flat_map(|t| t.panes.iter_mut().map(|p| &mut p.term.graphics)));
@@ -345,12 +367,14 @@ impl App {
                     scrollbar_shown(sb.mode, &pane.term).then_some((sb.width, sb.min_handle_height, sb.opacity))
                 },
             };
-            self.renderer.draw_term(&pane.term, &mut self.fonts, &style, pane.inner, pad);
+            let changed = self.dirty || pane.term.dirty;
+            self.renderer.draw_term(*id, &pane.term, &mut self.fonts, &style, pane.inner, pad, changed);
             pane.term.dirty = false;
         }
         self.renderer.draw_shapes(&mut self.fonts, &decorations);
         self.renderer.finish();
         self.frame_pending = true;
+        self.last_draw = Instant::now();
         self.dirty = false;
     }
 
@@ -428,11 +452,9 @@ impl App {
             }
             return;
         }
-        if self.animating() {
-            self.dirty = true;
-        }
+        let animating = self.animating();
         let tab = &self.tabs[self.active_tab];
-        let changed = self.dirty || tab.panes.iter().any(|p| p.term.dirty && visible.contains(&p.id));
+        let changed = animating || self.dirty || tab.panes.iter().any(|p| p.term.dirty && visible.contains(&p.id));
         if self.configured && changed && !self.frame_pending {
             self.draw();
         }
@@ -469,10 +491,11 @@ impl App {
             .insert_source(Timer::from_duration(interval), move |_, _, app: &mut App| {
                 if app.blinking() {
                     app.blink_on = !app.blink_on;
-                    app.dirty = true;
+                    app.dirty |= !app.config.cursor.blink_ease;
                     TimeoutAction::ToDuration(interval)
                 } else {
-                    if !app.blink_on {
+                    // Fading may have stopped at any opacity.
+                    if !app.blink_on || app.config.cursor.blink_ease {
                         app.blink_on = true;
                         app.dirty = true;
                     }
@@ -1322,6 +1345,8 @@ pub fn run(opts: Options) -> Result<(), String> {
         last_input: Instant::now(),
         blink_timer: None,
         sync_timer: false,
+        last_draw: Instant::now(),
+        fade_timer: false,
         hover: None,
         pointer_icon: CursorIcon::Text,
         bar_press: false,

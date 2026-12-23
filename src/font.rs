@@ -62,7 +62,7 @@ pub struct Fonts {
     /// Regular, bold, italic, bold italic, then fallbacks.
     faces: Vec<Face>,
     fallback_paths: HashMap<(PathBuf, usize), u16>,
-    lookup: HashMap<(char, u8), Option<GlyphKey>>,
+    lookup: HashMap<(char, u8), Option<GlyphKey>, foldhash::fast::RandomState>,
     ctx: ScaleContext,
     pub px: f32,
     pub metrics: Metrics,
@@ -99,7 +99,7 @@ impl Fonts {
             family: cfg.family.clone(),
             faces,
             fallback_paths: HashMap::new(),
-            lookup: HashMap::new(),
+            lookup: HashMap::default(),
             ctx: ScaleContext::new(),
             px,
             metrics,

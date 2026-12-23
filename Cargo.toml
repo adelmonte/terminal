@@ -7,6 +7,7 @@ license = "GPL-3.0-or-later"
 repository = "https://github.com/adelmonte/terminal"
 
 [dependencies]
+foldhash = "0.2.0"
 fontconfig = "0.11.0"
 glow = "0.18.0"
 khronos-egl = { version = "6.0.0", features = ["static"] }

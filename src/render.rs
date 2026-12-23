@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::ops::Range;
 
 use glow::HasContext;
 use khronos_egl as egl;
@@ -76,7 +77,7 @@ const MASK: f32 = 1.0;
 const COLOR: f32 = 2.0;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 struct Instance {
     rect: [f32; 4],
     uv: [f32; 4],
@@ -101,13 +102,13 @@ struct Atlas {
     x: u32,
     y: u32,
     row_h: u32,
-    glyphs: HashMap<(GlyphKey, u32, u32), Option<AtlasGlyph>>,
+    glyphs: HashMap<(GlyphKey, u32, u32), Option<AtlasGlyph>, foldhash::fast::RandomState>,
     full: bool,
 }
 
 impl Atlas {
     fn new() -> Atlas {
-        Atlas { x: 0, y: 0, row_h: 0, glyphs: HashMap::new(), full: false }
+        Atlas { x: 0, y: 0, row_h: 0, glyphs: HashMap::default(), full: false }
     }
 
     fn alloc(&mut self, w: u32, h: u32) -> Option<(u32, u32)> {
@@ -127,6 +128,7 @@ impl Atlas {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
 pub struct Style {
     pub focused: bool,
     pub cursor_visible: bool,
@@ -147,6 +149,13 @@ pub struct Style {
     /// Width (logical pixels), minimum handle height (lines) and opacity of
     /// the scrollbar, if it is shown.
     pub scrollbar: Option<(f32, f32, f32)>,
+}
+
+impl Style {
+    /// Everything but the fade and the trail is the same.
+    fn same_text(&self, other: &Style) -> bool {
+        Style { cursor_alpha: other.cursor_alpha, trail: other.trail, ..*self } == *other
+    }
 }
 
 /// Where a window's scrollbar handle runs, in device pixels.
@@ -199,6 +208,20 @@ struct ImageQuad {
     inst: Instance,
 }
 
+/// What a terminal looked like when it was last drawn, to draw it again
+/// while only its cursor fades or trails.
+struct Built {
+    id: u32,
+    area: Rect,
+    pad: f32,
+    style: Style,
+    bg: Vec<Instance>,
+    fg: Vec<Instance>,
+    images: Vec<ImageQuad>,
+    /// Where the cursor's cell is in `bg` and `fg`.
+    cursor: Option<(Range<usize>, Range<usize>)>,
+}
+
 /// The image id a placeholder color encodes.
 fn color_id(c: Color) -> u32 {
     match c {
@@ -232,7 +255,7 @@ pub struct Renderer {
     display: egl::Display,
     context: egl::Context,
     surface: egl::Surface,
-    wl_egl: WlEglSurface,
+    wl_egl: Option<WlEglSurface>,
     gl: glow::Context,
     program: glow::Program,
     vao: glow::VertexArray,
@@ -247,6 +270,8 @@ pub struct Renderer {
     bg: Vec<Instance>,
     fg: Vec<Instance>,
     images: Vec<ImageQuad>,
+    cursor_at: Option<(Range<usize>, Range<usize>)>,
+    built: Vec<Built>,
     pub width: u32,
     pub height: u32,
 }
@@ -260,6 +285,24 @@ impl Renderer {
         let egl = egl::Instance::new(egl::Static);
         // SAFETY: the pointer is the live wl_display of `conn`.
         let display = unsafe { egl.get_display(conn.backend().display_ptr() as *mut c_void) }.ok_or("no EGL display")?;
+        Renderer::on(egl, display, egl::WINDOW_BIT, width, height, |egl, config| {
+            let wl_egl = WlEglSurface::new(surface.id(), width as i32, height as i32).map_err(|e| format!("wl_egl_window: {e}"))?;
+            // SAFETY: `wl_egl` outlives the EGL surface (both live in Renderer;
+            // the surface is destroyed first in Drop).
+            let surface = unsafe { egl.create_window_surface(display, config, wl_egl.ptr() as egl::NativeWindowType, None) }
+                .map_err(|e| format!("eglCreateWindowSurface: {e}"))?;
+            Ok((surface, Some(wl_egl)))
+        })
+    }
+
+    fn on(
+        egl: egl::Instance<egl::Static>,
+        display: egl::Display,
+        surface_type: egl::Int,
+        width: u32,
+        height: u32,
+        surface: impl FnOnce(&egl::Instance<egl::Static>, egl::Config) -> Result<(egl::Surface, Option<WlEglSurface>), String>,
+    ) -> Result<Renderer, String> {
         egl.initialize(display).map_err(|e| format!("eglInitialize: {e}"))?;
         egl.bind_api(egl::OPENGL_ES_API).map_err(|e| format!("eglBindAPI: {e}"))?;
         let attrs = [
@@ -267,7 +310,7 @@ impl Renderer {
             egl::GREEN_SIZE, 8,
             egl::BLUE_SIZE, 8,
             egl::ALPHA_SIZE, 8,
-            egl::SURFACE_TYPE, egl::WINDOW_BIT,
+            egl::SURFACE_TYPE, surface_type,
             egl::RENDERABLE_TYPE, egl::OPENGL_ES3_BIT,
             egl::NONE,
         ];
@@ -278,11 +321,7 @@ impl Renderer {
         let context = egl
             .create_context(display, config, None, &[egl::CONTEXT_MAJOR_VERSION, 3, egl::NONE])
             .map_err(|e| format!("eglCreateContext: {e}"))?;
-        let wl_egl = WlEglSurface::new(surface.id(), width as i32, height as i32).map_err(|e| format!("wl_egl_window: {e}"))?;
-        // SAFETY: `wl_egl` outlives the EGL surface (both live in Renderer;
-        // the surface is destroyed first in Drop).
-        let egl_surface = unsafe { egl.create_window_surface(display, config, wl_egl.ptr() as egl::NativeWindowType, None) }
-            .map_err(|e| format!("eglCreateWindowSurface: {e}"))?;
+        let (egl_surface, wl_egl) = surface(&egl, config)?;
         egl.make_current(display, Some(egl_surface), Some(egl_surface), Some(context))
             .map_err(|e| format!("eglMakeCurrent: {e}"))?;
         // Frame callbacks pace drawing; don't block in eglSwapBuffers.
@@ -315,6 +354,8 @@ impl Renderer {
             bg: Vec::new(),
             fg: Vec::new(),
             images: Vec::new(),
+            cursor_at: None,
+            built: Vec::new(),
             width,
             height,
         })
@@ -322,7 +363,10 @@ impl Renderer {
 
     pub fn resize(&mut self, width: u32, height: u32) {
         if (width, height) != (self.width, self.height) {
-            self.wl_egl.resize(width as i32, height as i32, 0, 0);
+            if let Some(w) = &self.wl_egl {
+                w.resize(width as i32, height as i32, 0, 0);
+            }
+            self.built.clear();
             self.width = width;
             self.height = height;
         }
@@ -363,6 +407,9 @@ impl Renderer {
         let mut live = std::collections::HashSet::new();
         for g in all {
             live.extend(g.images.iter().map(|i| i.serial));
+            if g.changed {
+                self.built.clear();
+            }
             self.upload_images(g);
         }
         unsafe {
@@ -411,6 +458,7 @@ impl Renderer {
     /// Forgets rasterized glyphs (after a font size change).
     pub fn clear_glyphs(&mut self) {
         self.atlas = Atlas::new();
+        self.built.clear();
     }
 
     fn glyph(&mut self, fonts: &mut Fonts, key: GlyphKey, cells: u32, scale: f32) -> Option<AtlasGlyph> {
@@ -544,22 +592,21 @@ impl Renderer {
         let _ = self.egl.swap_buffers(self.display, self.surface);
     }
 
-    /// Draws a terminal in `area` (device pixels, padding included),
-    /// clipped to it.
-    pub fn draw_term(&mut self, term: &Term, fonts: &mut Fonts, style: &Style, area: Rect, pad: f32) {
-        for _ in 0..2 {
-            self.build(term, fonts, style, area, pad);
-            if !self.atlas.full {
-                break;
-            }
-            self.atlas = Atlas::new();
-        }
+    /// Forgets how the windows not in `shown` were last drawn.
+    pub fn retain_built(&mut self, shown: impl Fn(u32) -> bool) {
+        self.built.retain(|b| shown(b.id));
+    }
+
+    /// Draws terminal `id` in `area` (device pixels, padding included),
+    /// clipped to it. Unless it `changed`, what was drawn last is reused.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_term(&mut self, id: u32, term: &Term, fonts: &mut Fonts, style: &Style, area: Rect, pad: f32, changed: bool) {
+        self.prepare(id, term, fonts, style, area, pad, changed);
         unsafe {
             let gl = &self.gl;
             gl.enable(glow::SCISSOR_TEST);
             gl.scissor(area.x as i32, self.height as i32 - (area.y + area.h) as i32, area.w as i32, area.h as i32);
         }
-        self.images.sort_by_key(|q| q.z);
         self.draw_images(|z| z < graphics::BELOW_BG);
         self.draw_instances(&self.bg, self.texture);
         if let Some(corners) = style.trail {
@@ -570,6 +617,51 @@ impl Renderer {
         self.draw_instances(&self.fg, self.texture);
         self.draw_images(|z| z >= 0);
         unsafe { self.gl.disable(glow::SCISSOR_TEST) };
+        self.built.push(Built {
+            id,
+            area,
+            pad,
+            style: *style,
+            bg: std::mem::take(&mut self.bg),
+            fg: std::mem::take(&mut self.fg),
+            images: std::mem::take(&mut self.images),
+            cursor: self.cursor_at.take(),
+        });
+    }
+
+    /// Fills `bg`, `fg` and `images` for a terminal.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare(&mut self, id: u32, term: &Term, fonts: &mut Fonts, style: &Style, area: Rect, pad: f32, changed: bool) {
+        if let Some(i) = self.built.iter().position(|b| b.id == id) {
+            let mut last = self.built.swap_remove(i);
+            let same = !changed && last.area == area && last.pad == pad && last.style.same_text(style);
+            if same && (last.style.cursor_alpha == style.cursor_alpha || self.fade(&mut last, term, fonts, style)) {
+                (self.bg, self.fg, self.images, self.cursor_at) = (last.bg, last.fg, last.images, last.cursor);
+                return;
+            }
+            (self.bg, self.fg, self.images) = (last.bg, last.fg, last.images);
+        }
+        for _ in 0..2 {
+            self.build(term, fonts, style, area, pad, None);
+            if !self.atlas.full {
+                break;
+            }
+            self.clear_glyphs();
+        }
+        self.images.sort_by_key(|q| q.z);
+    }
+
+    /// Redoes the cursor's cell in `last` for the opacity in `style`. False
+    /// if everything has to be built anew.
+    fn fade(&mut self, last: &mut Built, term: &Term, fonts: &mut Fonts, style: &Style) -> bool {
+        let Some((bg, fg)) = last.cursor.clone() else { return true };
+        self.build(term, fonts, style, last.area, last.pad, Some(term.cursor()));
+        if self.atlas.full || (self.bg.len(), self.fg.len()) != (bg.len(), fg.len()) {
+            return false;
+        }
+        last.bg[bg].copy_from_slice(&self.bg);
+        last.fg[fg].copy_from_slice(&self.fg);
+        true
     }
 
     /// Draws rectangles, filled quadrilaterals and text, in order.
@@ -604,27 +696,31 @@ impl Renderer {
         self.fg = fg;
     }
 
-    fn build(&mut self, term: &Term, fonts: &mut Fonts, style: &Style, area: Rect, pad: f32) {
+    /// Fills `bg`, `fg` and `images` with the whole terminal, or with one
+    /// cell's rectangles and glyphs if `only` is given.
+    fn build(&mut self, term: &Term, fonts: &mut Fonts, style: &Style, area: Rect, pad: f32, only: Option<(usize, usize)>) {
         self.bg.clear();
         self.fg.clear();
         self.images.clear();
+        self.cursor_at = None;
         self.atlas.full = false;
         let m = fonts.metrics;
         let (cw, ch) = (m.cell_w as f32, m.cell_h as f32);
         let (ox, oy) = (area.x + pad, area.y + pad);
         let default_bg = term.palette.bg;
         let (cur_x, cur_y) = term.cursor();
-        let show_cursor = style.cursor_visible && term.modes.cursor_visible && term.scroll == 0 && style.cursor_alpha > 0.0;
+        let show_cursor = style.cursor_visible && term.modes.cursor_visible && term.scroll == 0;
         let ca = style.cursor_alpha.clamp(0.0, 1.0);
         let cursor_color = style.cursor_color.or(term.palette.cursor).unwrap_or(term.palette.fg);
 
-        for y in 0..term.rows {
+        let (cols, rows) = only.map_or((0..term.cols, 0..term.rows), |(x, y)| (x..x + 1, y..y + 1));
+        for y in rows {
             let row = term.display_row(y);
             let line = term.display_line(y);
             let py = oy + y as f32 * ch;
             let blank = Cell::default();
             let mut prev_ph: Option<PlaceholderCell> = None;
-            for x in 0..term.cols {
+            for x in cols.clone() {
                 let cell = row.cells.get(x).unwrap_or(&blank);
                 let f = cell.attrs.flags;
                 if f & flags::SPACER != 0 {
@@ -659,6 +755,7 @@ impl Renderer {
                     );
                 }
                 let is_cursor = show_cursor && x == cur_x && y == cur_y;
+                let start = (self.bg.len(), self.fg.len());
                 let block = is_cursor && style.focused && style.cursor_shape == CursorShape::Block;
                 if bg_set && (bg != default_bg || f & flags::INVERSE != 0 || selected) {
                     self.rect(false, px, py, cw * width, ch, rgba(bg, 255));
@@ -760,7 +857,13 @@ impl Renderer {
                         self.rect(true, px, py + ch - h, w, h, c);
                     }
                 }
+                if is_cursor {
+                    self.cursor_at = Some((start.0..self.bg.len(), start.1..self.fg.len()));
+                }
             }
+        }
+        if only.is_some() {
+            return;
         }
 
         let top = term.display_line(0) as f64;
@@ -944,5 +1047,84 @@ impl Drop for Renderer {
         let _ = self.egl.make_current(self.display, None, None, None);
         let _ = self.egl.destroy_surface(self.display, self.surface);
         let _ = self.egl.destroy_context(self.display, self.context);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    const W: u32 = 900;
+    const H: u32 = 600;
+
+    /// A renderer without a window, or None where there is no GPU driver.
+    fn offscreen() -> Option<Renderer> {
+        const SURFACELESS: egl::Enum = 0x31DD;
+        let egl = egl::Instance::new(egl::Static);
+        // SAFETY: the surfaceless platform takes no native display.
+        let display = unsafe { egl.get_platform_display(SURFACELESS, std::ptr::null_mut(), &[egl::ATTRIB_NONE]) }.ok()?;
+        Renderer::on(egl, display, egl::PBUFFER_BIT, W, H, |egl, config| {
+            let attrs = [egl::WIDTH, W as i32, egl::HEIGHT, H as i32, egl::NONE];
+            Ok((egl.create_pbuffer_surface(display, config, &attrs).map_err(|e| e.to_string())?, None))
+        })
+        .ok()
+    }
+
+    fn style(alpha: f32, shape: CursorShape) -> Style {
+        Style {
+            focused: true,
+            cursor_visible: true,
+            cursor_alpha: alpha,
+            trail: None,
+            cursor_shape: shape,
+            cursor_color: None,
+            cursor_text: Some(Rgb(17, 17, 17)),
+            selection_fg: None,
+            selection_bg: None,
+            scale: 1.5,
+            hover: None,
+            url_color: None,
+            scrollbar: None,
+        }
+    }
+
+    fn frame(r: &mut Renderer, t: &Term, fonts: &mut Fonts, style: &Style, changed: bool) -> Vec<u8> {
+        r.begin(t.palette.bg, 0.6);
+        r.draw_term(1, t, fonts, style, Rect { x: 0.0, y: 0.0, w: W as f32, h: H as f32 }, 10.0, changed);
+        let mut px = vec![0; (W * H * 4) as usize];
+        unsafe {
+            r.gl.read_pixels(0, 0, W as i32, H as i32, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut px)));
+        }
+        px
+    }
+
+    #[test]
+    fn fading_matches_a_full_redraw() {
+        let Some(mut r) = offscreen() else {
+            eprintln!("skipped: no offscreen EGL");
+            return;
+        };
+        let config = Config::default();
+        let mut fonts = Fonts::new(&config.font, 10.0, 1.5).unwrap();
+        let mut t = Term::new(60, 20, 100, config.colors.palette());
+        let mut p = vte::Parser::new();
+        let text = "\x1b[31mred \x1b[1;4;44mbold under\x1b[0m \x1b[4;58;5;3mcolored line\x1b[0m \x1b[7minverse\x1b[0m \x1b[9mstrike\x1b[0m wide \u{4e2d}\u{6587} e\u{301}\r\n";
+        for _ in 0..8 {
+            t.feed(&mut p, text.as_bytes());
+        }
+        for shape in [CursorShape::Block, CursorShape::Beam, CursorShape::Underline] {
+            for x in 1..=55 {
+                t.feed(&mut p, format!("\x1b[3;{x}H").as_bytes());
+                frame(&mut r, &t, &mut fonts, &style(1.0, shape), true);
+                for alpha in [0.7, 0.0, 0.31] {
+                    let faded = frame(&mut r, &t, &mut fonts, &style(alpha, shape), false);
+                    let full = frame(&mut r, &t, &mut fonts, &style(alpha, shape), true);
+                    assert!(faded == full, "{shape:?} cursor in column {x} at {alpha}");
+                }
+            }
+        }
+        let before = frame(&mut r, &t, &mut fonts, &style(1.0, CursorShape::Block), true);
+        assert!(before != frame(&mut r, &t, &mut fonts, &style(0.5, CursorShape::Block), false), "the cursor fades");
     }
 }
